@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -678,7 +679,9 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	for i := range argv {
 		argv[i] = strings.ReplaceAll(argv[i], "/srv/build/candidates/OUTPUT", remote+"/artifact")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour+32*time.Minute)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), workTerminationSignals()...)
+	defer stopSignals()
+	ctx, cancel := context.WithTimeout(sigCtx, 2*time.Hour+32*time.Minute)
 	defer cancel()
 	target := policy.User + "@" + policy.Host
 	// Deferred first, so it runs after the cleanup call below.
@@ -702,7 +705,7 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	var deltaUpload remoteSourceUpload
 	useDelta := remoteSourceDeltaEnabled()
 	if useDelta {
-		up, deltaErr := uploadRemoteSourcesDelta(ssh, streams.Stderr, dir, policy.Host, remote, "pressure-"+job, common, modules, scope)
+		up, deltaErr := uploadRemoteSourcesDelta(ctx, ssh, streams.Stderr, dir, policy.Host, remote, "pressure-"+job, common, modules, scope)
 		switch {
 		case errors.Is(deltaErr, errRemoteSourceUnsupported):
 			useDelta = false

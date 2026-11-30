@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"time"
@@ -412,7 +413,9 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 		}
 		recordControlEvent(dir, event)
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), workTerminationSignals()...)
+	defer stopSignals()
+	ctx, cancel := context.WithTimeout(sigCtx, 2*time.Hour)
 	defer cancel()
 	target := policy.User + "@" + policy.Host
 	// Deferred first, so it runs after the cleanup call below.
@@ -432,7 +435,7 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 	nextStage("source_upload_ms")
 	uploaded := false
 	if remoteSourceDeltaEnabled() {
-		up, deltaErr := uploadRemoteSourcesDelta(ssh, streams.Stderr, dir, policy.Host, remote, "pressure-"+job, common, modules, scope)
+		up, deltaErr := uploadRemoteSourcesDelta(ctx, ssh, streams.Stderr, dir, policy.Host, remote, "pressure-"+job, common, modules, scope)
 		switch {
 		case errors.Is(deltaErr, errRemoteSourceUnsupported):
 		case deltaErr != nil:

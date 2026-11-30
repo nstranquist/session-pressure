@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -295,7 +296,7 @@ func planRemoteSourceDelta(entries []remoteSourceEntry, base map[string]remoteSo
 // file, then the control files. It returns the new manifest and the bytes
 // sent. A file that vanished before it was read is dropped from the
 // manifest; a file that changed after hashing is sent as read.
-func writeRemoteSourceDelta(w io.Writer, entries []remoteSourceEntry, send []int, removed []string, base map[string]remoteSourceLine, expect string) ([]byte, int64, error) {
+func writeRemoteSourceDelta(ctx context.Context, w io.Writer, entries []remoteSourceEntry, send []int, removed []string, base map[string]remoteSourceLine, expect string) ([]byte, int64, error) {
 	zw := gzip.NewWriter(w)
 	tw := tar.NewWriter(zw)
 	fail := func(err error) ([]byte, int64, error) {
@@ -316,6 +317,9 @@ func writeRemoteSourceDelta(w io.Writer, entries []remoteSourceEntry, send []int
 	now := time.Now()
 	var sent int64
 	for _, i := range send {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 		e := entries[i]
 		body, err := os.ReadFile(e.path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -458,9 +462,28 @@ func remoteSourceDeltaScript(remote, key, request string) string {
 	}, "\n")
 }
 
-// remoteSourceBaseKey names one closure on one box. It depends only on the
-// closure layout, so every caller of the same checkout shares the base.
+// remoteSourceBaseKey names one closure layout on one box. It depends on the
+// relative module layout inside common rather than the absolute checkout path,
+// so checkouts, worktrees, and snapshots with identical relative geometry share
+// one warm remote base instead of reseeding from scratch.
 func remoteSourceBaseKey(host, common string, modules []string, scope remoteInputScope) string {
+	rels := make([]string, 0, len(modules))
+	for _, m := range modules {
+		if rel, err := filepath.Rel(common, m); err == nil {
+			rels = append(rels, filepath.ToSlash(rel))
+		} else {
+			rels = append(rels, filepath.ToSlash(m))
+		}
+	}
+	sort.Strings(rels)
+	sum := sha256.Sum256([]byte(host + "\x00" + fmt.Sprint(int(scope)) + "\x00" + strings.Join(rels, "\x00")))
+	return hex.EncodeToString(sum[:16])
+}
+
+// remoteSourceStatKey keys the local inode/mtime stat cache per concrete
+// checkout root so independent checkouts sharing a remote base do not evict
+// each other's stat entries.
+func remoteSourceStatKey(host, common string, modules []string, scope remoteInputScope) string {
 	sorted := append([]string(nil), modules...)
 	sort.Strings(sorted)
 	sum := sha256.Sum256([]byte(host + "\x00" + common + "\x00" + fmt.Sprint(int(scope)) + "\x00" + strings.Join(sorted, "\x00")))
@@ -495,7 +518,10 @@ func saveLocalRemoteSourceBase(stateDir, key string, manifest []byte) {
 // uploadRemoteSourcesDelta builds remote/source on the box. ssh runs one
 // remote command. It tries the base this Mac last sent, then the base the
 // box reports, then a full seed; any other failure is returned.
-func uploadRemoteSourcesDelta(ssh func(string) *exec.Cmd, stderr io.Writer, stateDir, host, remote, request, common string, modules []string, scope remoteInputScope) (remoteSourceUpload, error) {
+func uploadRemoteSourcesDelta(ctx context.Context, ssh func(string) *exec.Cmd, stderr io.Writer, stateDir, host, remote, request, common string, modules []string, scope remoteInputScope) (remoteSourceUpload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	scanStart := time.Now()
 	entries, _, err := collectRemoteSources(modules, common, scope)
 	collectMS := time.Since(scanStart).Milliseconds()
@@ -508,15 +534,19 @@ func uploadRemoteSourcesDelta(ssh func(string) *exec.Cmd, stderr io.Writer, stat
 		}
 	}
 	key := remoteSourceBaseKey(host, common, modules, scope)
+	statKey := remoteSourceStatKey(host, common, modules, scope)
 	hashStarted := time.Now()
-	stat, hashed, err := hashRemoteSources(entries, loadRemoteSourceStat(stateDir, key), scanStart)
+	stat, hashed, err := hashRemoteSources(entries, loadRemoteSourceStat(stateDir, statKey), scanStart)
 	if err != nil {
 		return remoteSourceUpload{}, err
 	}
 	hashMS := time.Since(hashStarted).Milliseconds()
-	saveRemoteSourceStat(stateDir, key, stat)
+	saveRemoteSourceStat(stateDir, statKey, stat)
 	sendStarted := time.Now()
 	send := func(mode string, base map[string]remoteSourceLine, expect string) (remoteSourceUpload, error) {
+		if err := ctx.Err(); err != nil {
+			return remoteSourceUpload{mode: mode}, err
+		}
 		plan, removed := planRemoteSourceDelta(entries, base)
 		if base != nil && float64(len(plan)) > remoteSourceDeltaMaxShare*float64(max(len(entries), 1)) {
 			mode, base, expect, removed = remoteUploadSeed, nil, "none", nil
@@ -531,7 +561,7 @@ func uploadRemoteSourcesDelta(ssh func(string) *exec.Cmd, stderr io.Writer, stat
 		if err := cmd.Start(); err != nil {
 			return remoteSourceUpload{}, err
 		}
-		manifest, sent, writeErr := writeRemoteSourceDelta(pipe, entries, plan, removed, base, expect)
+		manifest, sent, writeErr := writeRemoteSourceDelta(ctx, pipe, entries, plan, removed, base, expect)
 		_ = pipe.Close()
 		waitErr := cmd.Wait()
 		var exit *exec.ExitError
@@ -550,6 +580,9 @@ func uploadRemoteSourcesDelta(ssh func(string) *exec.Cmd, stderr io.Writer, stat
 			return up, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return remoteSourceUpload{}, err
+	}
 	// Another caller moved the base, or this Mac never sent one: diff
 	// against what the box holds.
 	if body, err := ssh("cat " + shellQuote(remoteSourceBaseRoot+"/"+key+".manifest") + " 2>/dev/null").Output(); err == nil && len(body) > 0 {
@@ -559,6 +592,9 @@ func uploadRemoteSourcesDelta(ssh func(string) *exec.Cmd, stderr io.Writer, stat
 				return up, err
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return remoteSourceUpload{}, err
 	}
 	up, err := send(remoteUploadSeed, nil, "none")
 	if errors.Is(err, errRemoteSourceStale) {

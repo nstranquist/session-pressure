@@ -3,6 +3,7 @@ package sessionpressure
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -46,7 +47,7 @@ func TestRemoteSourceDeltaAlongsideCandidateUpload(t *testing.T) {
 	writeTree(t, module, map[string]string{"go.mod": "module example.test/mod\n", "a.go": "package mod\n"})
 	done := make(chan error, 1)
 	go func() {
-		_, err := uploadRemoteSourcesDelta(ssh, os.Stderr, state, "box", filepath.Join(jobs, "delta"), "delta", common, []string{module}, remoteScopeModules)
+		_, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, "delta"), "delta", common, []string{module}, remoteScopeModules)
 		done <- err
 	}()
 	select {
@@ -101,7 +102,7 @@ func TestRemoteSourceDeltaPruneSkipsActiveBase(t *testing.T) {
 	common := t.TempDir()
 	module := filepath.Join(common, "mod")
 	writeTree(t, module, map[string]string{"go.mod": "module example.test/mod\n"})
-	if _, err := uploadRemoteSourcesDelta(ssh, os.Stderr, t.TempDir(), "box", filepath.Join(t.TempDir(), "job"), "prune", common, []string{module}, remoteScopeModules); err != nil {
+	if _, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, t.TempDir(), "box", filepath.Join(t.TempDir(), "job"), "prune", common, []string{module}, remoteScopeModules); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(active, "source")); err != nil {
@@ -239,7 +240,7 @@ func TestRemoteSourceDeltaEndToEnd(t *testing.T) {
 	upload := func(label, stateDir string) remoteSourceUpload {
 		t.Helper()
 		remote := filepath.Join(jobs, label)
-		up, err := uploadRemoteSourcesDelta(ssh, os.Stderr, stateDir, "box", remote, "pressure-"+label, common, modules, remoteScopeModules)
+		up, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, stateDir, "box", remote, "pressure-"+label, common, modules, remoteScopeModules)
 		if err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
@@ -304,7 +305,7 @@ func TestRemoteSourceDeltaKeepsFileModes(t *testing.T) {
 	module := filepath.Join(common, "mod")
 	writeTree(t, module, map[string]string{"go.mod": "module example.test/mod\n", "run.sh": "#!/bin/sh\n"})
 	state, jobs := t.TempDir(), t.TempDir()
-	if _, err := uploadRemoteSourcesDelta(ssh, os.Stderr, state, "box", filepath.Join(jobs, "a"), "a", common, []string{module}, remoteScopeModules); err != nil {
+	if _, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, "a"), "a", common, []string{module}, remoteScopeModules); err != nil {
 		t.Fatal(err)
 	}
 	regular, err := os.Stat(filepath.Join(jobs, "a", "source", "mod", "go.mod"))
@@ -317,7 +318,7 @@ func TestRemoteSourceDeltaKeepsFileModes(t *testing.T) {
 	if err := os.Chmod(filepath.Join(module, "run.sh"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	up, err := uploadRemoteSourcesDelta(ssh, os.Stderr, state, "box", filepath.Join(jobs, "b"), "b", common, []string{module}, remoteScopeModules)
+	up, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, "b"), "b", common, []string{module}, remoteScopeModules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +344,7 @@ func TestRemoteSourceDeltaKeepsFileModes(t *testing.T) {
 	if err := os.Chmod(filepath.Join(base, "mod", "go.mod"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	up, err = uploadRemoteSourcesDelta(ssh, os.Stderr, state, "box", filepath.Join(jobs, "recovered"), "recovered", common, []string{module}, remoteScopeModules)
+	up, err = uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, "recovered"), "recovered", common, []string{module}, remoteScopeModules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +375,7 @@ func TestRemoteSourceStatCacheSkipsUnchangedFiles(t *testing.T) {
 	state, jobs := t.TempDir(), t.TempDir()
 	run := func(label string) remoteSourceUpload {
 		t.Helper()
-		up, err := uploadRemoteSourcesDelta(ssh, os.Stderr, state, "box", filepath.Join(jobs, label), label, common, []string{module}, remoteScopeModules)
+		up, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, label), label, common, []string{module}, remoteScopeModules)
 		if err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
@@ -392,4 +393,67 @@ func TestRemoteSourceStatCacheSkipsUnchangedFiles(t *testing.T) {
 		t.Fatalf("edited upload = %+v, want 1 hashed and 1 sent", up)
 	}
 	sameTree(t, "edited", treeFiles(t, filepath.Join(jobs, "edited", "source")), treeFiles(t, common))
+}
+
+func TestRemoteSourceBaseKeySharesRelativeLayoutAcrossRoots(t *testing.T) {
+	rootA := filepath.Join(t.TempDir(), "shadow-a", "dev")
+	rootB := filepath.Join(t.TempDir(), "shadow-b", "dev")
+	modsA := []string{filepath.Join(rootA, "repo", "mod"), filepath.Join(rootA, "sib")}
+	modsB := []string{filepath.Join(rootB, "repo", "mod"), filepath.Join(rootB, "sib")}
+
+	keyA := remoteSourceBaseKey("box", rootA, modsA, remoteScopeModules)
+	keyB := remoteSourceBaseKey("box", rootB, modsB, remoteScopeModules)
+	if keyA != keyB {
+		t.Fatalf("same relative layout produced different base keys: %s != %s", keyA, keyB)
+	}
+	statA := remoteSourceStatKey("box", rootA, modsA, remoteScopeModules)
+	statB := remoteSourceStatKey("box", rootB, modsB, remoteScopeModules)
+	if statA == statB {
+		t.Fatalf("distinct roots must keep separate stat keys: %s", statA)
+	}
+}
+
+func TestRemoteSourceDeltaReusesBaseAcrossSnapshotRoots(t *testing.T) {
+	ssh := deltaBox(t)
+	rootA := filepath.Join(t.TempDir(), "shadow-a", "dev")
+	rootB := filepath.Join(t.TempDir(), "shadow-b", "dev")
+	modsA := []string{filepath.Join(rootA, "repo", "mod"), filepath.Join(rootA, "sib")}
+	modsB := []string{filepath.Join(rootB, "repo", "mod"), filepath.Join(rootB, "sib")}
+
+	writeTree(t, filepath.Join(rootA, "repo", "mod"), map[string]string{"go.mod": "module example.test/mod\n", "a.go": "package mod\n", "b.go": "package mod\n"})
+	writeTree(t, filepath.Join(rootA, "sib"), map[string]string{"go.mod": "module example.test/sib\n", "s.go": "package sib\n"})
+	writeTree(t, filepath.Join(rootB, "repo", "mod"), map[string]string{"go.mod": "module example.test/mod\n", "a.go": "package mod // changed\n", "b.go": "package mod\n"})
+	writeTree(t, filepath.Join(rootB, "sib"), map[string]string{"go.mod": "module example.test/sib\n", "s.go": "package sib\n"})
+
+	state, jobs := t.TempDir(), t.TempDir()
+	first, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, "a"), "a", rootA, modsA, remoteScopeModules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.mode != remoteUploadSeed || first.files != 5 {
+		t.Fatalf("first upload = %+v, want 5-file seed", first)
+	}
+	second, err := uploadRemoteSourcesDelta(context.Background(), ssh, os.Stderr, state, "box", filepath.Join(jobs, "b"), "b", rootB, modsB, remoteScopeModules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.mode != remoteUploadDeltaKnown || second.files != 1 {
+		t.Fatalf("second upload from sibling snapshot root = %+v, want 1-file delta-known", second)
+	}
+	sameTree(t, "second root stage", treeFiles(t, filepath.Join(jobs, "b", "source")), treeFiles(t, rootB))
+}
+
+func TestWriteRemoteSourceDeltaHonorsCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(file, []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var buf bytes.Buffer
+	_, _, err := writeRemoteSourceDelta(ctx, &buf, []remoteSourceEntry{{rel: "a.go", path: file, mode: 0o644}}, []int{0}, nil, nil, "none")
+	if err == nil {
+		t.Fatal("expected canceled context error")
+	}
 }
