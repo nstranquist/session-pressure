@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Remote Go route: `GOFLAGS` from the go env file is read like Go.**
+  `remoteProfileReason`, eligibility checks and the build-output probe now
+  read `GOFLAGS` from the go env file (`go env -w`, `GOENV`, or `go/env`
+  under the user config directory) when the `GOFLAGS` environment variable
+  is empty, honoring `GOENV=off` and empty values. A remote Go command with
+  `GOFLAGS` set only in the go env file is refused before upload with the
+  same reason as the environment variable, and `go list` in the build-output
+  probe resolves a relative `GOENV` from the caller's working directory.
 - **Remote Go builds: a build without `-o` returns the binary Go writes.**
   Without `-o`, `go build` writes a binary into the working directory when
   its arguments are exactly one main package, also through a pattern such as

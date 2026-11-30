@@ -132,7 +132,7 @@ func remoteOutputReason(argv []string, getenv func(string) string) string {
 	if len(argv) < 2 {
 		return ""
 	}
-	goflags := strings.Fields(getenv("GOFLAGS"))
+	goflags := strings.Fields(goEnvValue(getenv, "", "GOFLAGS"))
 	switch argv[1] {
 	case "test":
 		if reason := goTestOutputReason("argument", argv[2:]); reason != "" {
@@ -214,7 +214,7 @@ func remoteWorkIneligibleReason(argv []string, getenv func(string) string) strin
 	if reason := localFileReason("argument", args); reason != "" {
 		return reason
 	}
-	if reason := localFileReason("GOFLAGS", splitGoArgs(strings.Fields(getenv("GOFLAGS")))); reason != "" {
+	if reason := localFileReason("GOFLAGS", splitGoArgs(strings.Fields(goEnvValue(getenv, "", "GOFLAGS")))); reason != "" {
 		return reason
 	}
 	if getenv("GOEXPERIMENT") != "" {

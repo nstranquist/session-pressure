@@ -9,7 +9,10 @@ func remoteProfileReason(argv []string, getenv func(string) string) string {
 	if len(argv) < 2 {
 		return "not a Go operation"
 	}
-	for _, key := range []string{"GOFLAGS", "GOEXPERIMENT", "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+	if goEnvValue(getenv, "", "GOFLAGS") != "" {
+		return "GOFLAGS needs an explicit runner profile"
+	}
+	for _, key := range []string{"GOEXPERIMENT", "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
 		if getenv(key) != "" {
 			return key + " needs an explicit runner profile"
 		}

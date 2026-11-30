@@ -122,7 +122,7 @@ func TestGoBuildImplicitOutputMatchesGoBuild(t *testing.T) {
 			before := goTreeEntries(t, dir)
 			build := exec.Command(goCmd, append([]string{"build"}, args...)...)
 			build.Dir = dir
-			build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=", "CGO_ENABLED=0")
+			build.Env = append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=", "CGO_ENABLED=0")
 			if out, err := build.CombinedOutput(); err != nil {
 				t.Fatalf("go build: %v\n%s", err, out)
 			}
@@ -293,6 +293,7 @@ func TestTryRemoteWorkChecksTheImplicitBinary(t *testing.T) {
 	if err := ConfigureRemoteWork(dir, true, "runner.example.test", "builder"); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GOENV", "off")
 	for _, key := range []string{"GOFLAGS", "GOEXPERIMENT", "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "CGO_ENABLED", "GOOS", "GOARCH"} {
 		t.Setenv(key, "")
 	}
@@ -325,5 +326,113 @@ func TestTryRemoteWorkChecksTheImplicitBinary(t *testing.T) {
 		if i < 2 && !failed || i == 2 && !declined {
 			t.Fatalf("control event %d: %s", i, line)
 		}
+	}
+}
+
+func TestGoBuildImplicitOutputReadsGoEnvFileGOFLAGS(t *testing.T) {
+	dir := writeGoTree(t, goBuildOutputFiles)
+	overlay := filepath.Join(dir, "overlay.json")
+	body, err := json.Marshal(map[string]map[string]string{"Replace": {filepath.Join(dir, "cmd", "b", "main.go"): ""}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overlay, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOFLAGS", "")
+
+	// Overlay in go env file GOFLAGS makes the walk step aside for go list.
+	goEnvOverlay := writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "overlay.env"), "GOFLAGS=-overlay="+overlay+"\n")
+	t.Setenv("GOENV", goEnvOverlay)
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./cmd/..."}); err != nil || got.name != "a" || got.probe != "go_list" {
+		t.Fatalf("overlay in go env file: %+v, %v; want a from go_list", got, err)
+	}
+
+	// Relative GOENV resolves from caller's working directory even when go list runs in dir.
+	cwdDir := t.TempDir()
+	writeTestGoEnvFile(t, filepath.Join(cwdDir, "rel.env"), "GOFLAGS=-tags=special\n")
+	t.Chdir(cwdDir)
+	t.Setenv("GOENV", "rel.env")
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./tags/..."}); err != nil || got.name != "x" || got.probe != "go_list" {
+		t.Fatalf("relative GOENV -tags=special: %+v, %v; want x from go_list", got, err)
+	}
+
+	// -buildmode=plugin in go env file adds .so.
+	goEnvPlugin := writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "plugin.env"), "GOFLAGS=-buildmode=plugin\n")
+	t.Setenv("GOENV", goEnvPlugin)
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./cmd/a"}); err != nil || got.name != "a.so" || got.probe != "go_list" {
+		t.Fatalf("plugin in go env file: %+v, %v; want a.so", got, err)
+	}
+
+	// -buildmode=archive in go env file writes nothing; CLI -buildmode=exe overrides it.
+	goEnvArchive := writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "archive.env"), "GOFLAGS=-buildmode=archive\n")
+	t.Setenv("GOENV", goEnvArchive)
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./cmd/a"}); err != nil || got.name != "" || got.probe != "" {
+		t.Fatalf("archive in go env file: %+v, %v; want empty", got, err)
+	}
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"-buildmode=exe", "./cmd/a"}); err != nil || got.name != "a" || got.probe != "go_list" {
+		t.Fatalf("CLI -buildmode=exe over go env file: %+v, %v; want a", got, err)
+	}
+
+	// -n in go env file writes nothing; CLI -n=false overrides it.
+	goEnvDryRun := writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "dryrun.env"), "GOFLAGS=-n\n")
+	t.Setenv("GOENV", goEnvDryRun)
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./cmd/a"}); err != nil || got.name != "" || got.probe != "" {
+		t.Fatalf("-n in go env file: %+v, %v; want empty", got, err)
+	}
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"-n=false", "./cmd/a"}); err != nil || got.name != "a" || got.probe != "go_list" {
+		t.Fatalf("CLI -n=false over go env file: %+v, %v; want a", got, err)
+	}
+
+	// GOENV=off and empty GOFLAGS= in go env file leave the probe unchanged.
+	t.Setenv("GOENV", "off")
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./tags/..."}); err != nil || got.name != "" || got.probe != "go_list" {
+		t.Fatalf("GOENV=off: %+v, %v; want empty", got, err)
+	}
+	goEnvEmpty := writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "empty.env"), "GOFLAGS=\n")
+	t.Setenv("GOENV", goEnvEmpty)
+	if got, err := goBuildImplicitOutput(dir, "go", []string{"./cmd/a"}); err != nil || got.name != "a" || got.probe != "go_list" {
+		t.Fatalf("empty GOFLAGS in go env file: %+v, %v; want a", got, err)
+	}
+}
+
+func TestTryRemoteWorkRefusesGoEnvFileGOFLAGSBeforeUpload(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("remote Go routing runs only on darwin")
+	}
+	mod := writeGoTree(t, goBuildOutputFiles)
+	t.Chdir(mod)
+	for _, key := range []string{"GOFLAGS", "GOEXPERIMENT", "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "CGO_ENABLED", "GOOS", "GOARCH"} {
+		t.Setenv(key, "")
+	}
+
+	stateDir := t.TempDir()
+	if err := ConfigureRemoteWork(stateDir, true, "runner.example.test", "builder"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture the exact refusal message when GOFLAGS is set as an environment variable.
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "-tags=special")
+	envHandled, envCode, envErr := TryRemoteWork(stateDir, WorkRunOptions{Class: WorkClassBuild, Command: []string{"go", "build", "./cmd/a"}}, WorkRunStreams{Stderr: &strings.Builder{}})
+	if !envHandled || envCode != workExitPolicyDenied || !IsWorkRefusal(envErr) {
+		t.Fatalf("env GOFLAGS: handled=%v code=%d err=%v", envHandled, envCode, envErr)
+	}
+
+	// Now clear GOFLAGS in the environment and set it only in a custom GOENV file.
+	t.Setenv("GOFLAGS", "")
+	customEnv := writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "custom.env"), "GOFLAGS=-tags=special\n")
+	t.Setenv("GOENV", customEnv)
+	fileHandled, fileCode, fileErr := TryRemoteWork(stateDir, WorkRunOptions{Class: WorkClassBuild, Command: []string{"go", "build", "./cmd/a"}}, WorkRunStreams{Stderr: &strings.Builder{}})
+	if !fileHandled || fileCode != envCode || !IsWorkRefusal(fileErr) || fileErr.Error() != envErr.Error() {
+		t.Fatalf("go env file GOFLAGS: handled=%v code=%d err=%v; want same refusal as env (%v)", fileHandled, fileCode, fileErr, envErr)
+	}
+	body, err := os.ReadFile(filepath.Join(stateDir, "work-control-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[1], `"event":"remote_work_declined"`) || !strings.Contains(lines[1], `"reason":"GOFLAGS needs an explicit runner profile"`) {
+		t.Fatalf("control events:\n%s", body)
 	}
 }

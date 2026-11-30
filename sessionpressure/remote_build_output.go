@@ -216,7 +216,33 @@ type goBuildArgs struct {
 }
 
 func parseGoBuildArgs(args []string) goBuildArgs {
+	return parseGoBuildArgsWithFlags(args, goEnvValue(os.Getenv, "", "GOFLAGS"))
+}
+
+func parseGoBuildArgsWithFlags(args []string, goflags string) goBuildArgs {
 	var out goBuildArgs
+	dryRun, invalidFlag := false, false
+	for _, arg := range strings.Fields(goflags) {
+		name, value, inline := goFlagName(arg)
+		switch name {
+		case "-n":
+			if !inline {
+				dryRun = true
+			} else if on, err := strconv.ParseBool(value); err != nil {
+				invalidFlag = true
+			} else {
+				dryRun = on
+			}
+		case "-buildmode":
+			if inline {
+				out.buildmode = value
+			}
+		case "-modfile", "-overlay":
+			if inline && value != "" {
+				out.otherFiles = true
+			}
+		}
+	}
 	i := 0
 	for ; i < len(args); i++ {
 		arg := args[i]
@@ -227,7 +253,7 @@ func parseGoBuildArgs(args []string) goBuildArgs {
 		start := i
 		if !inline && goFlagsWithValue[name] {
 			if i+1 == len(args) {
-				out.writesNothing = true // flag needs an argument
+				invalidFlag = true // flag needs an argument
 				break
 			}
 			i++
@@ -240,8 +266,13 @@ func parseGoBuildArgs(args []string) goBuildArgs {
 		case "-json":
 			continue // go list has its own -json
 		case "-n":
-			on, err := strconv.ParseBool(value)
-			out.writesNothing = out.writesNothing || !inline || err != nil || on
+			if !inline {
+				dryRun = true
+			} else if on, err := strconv.ParseBool(value); err != nil {
+				invalidFlag = true
+			} else {
+				dryRun = on
+			}
 		case "-buildmode":
 			out.buildmode = value
 		case "-modfile", "-overlay":
@@ -249,6 +280,7 @@ func parseGoBuildArgs(args []string) goBuildArgs {
 		}
 		out.listFlags = append(out.listFlags, args[start:i+1]...)
 	}
+	out.writesNothing = dryRun || invalidFlag
 	out.flagCount, out.packages = i, args[i:]
 	return out
 }
@@ -321,7 +353,13 @@ func goListBuildPackages(dir, goCmd string, args []string) ([]goListedPackage, e
 	listArgs := append([]string{"list", "-e", "-find", "-json=ImportPath,Name,GoFiles,CgoFiles,Error"}, args...)
 	cmd := exec.CommandContext(ctx, goCmd, listArgs...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	env := append(os.Environ(), "GOWORK=off")
+	if goenv := os.Getenv("GOENV"); goenv != "" && goenv != "off" && !filepath.IsAbs(goenv) {
+		if abs, err := filepath.Abs(goenv); err == nil {
+			env = append(env, "GOENV="+abs)
+		}
+	}
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

@@ -62,11 +62,17 @@ func readExpressGoEnvFile(environment []string, workdir string) (expressGoEnvFil
 // expressGoEnvFilePath follows the go command: GOENV names the file, GOENV=off
 // disables it, and otherwise it is go/env under the user config directory.
 func expressGoEnvFilePath(environment []string, workdir string) string {
-	if file := environmentValue(environment, "GOENV"); file != "" {
+	return goEnvFilePath(func(key string) string { return environmentValue(environment, key) }, workdir)
+}
+
+// goEnvFilePath follows the go command: GOENV names the file, GOENV=off
+// disables it, and otherwise it is go/env under the user config directory.
+func goEnvFilePath(getenv func(string) string, workdir string) string {
+	if file := getenv("GOENV"); file != "" {
 		if file == "off" {
 			return ""
 		}
-		if !filepath.IsAbs(file) {
+		if workdir != "" && !filepath.IsAbs(file) {
 			file = filepath.Join(workdir, file)
 		}
 		return filepath.Clean(file)
@@ -74,7 +80,7 @@ func expressGoEnvFilePath(environment []string, workdir string) string {
 	var dir string
 	switch runtime.GOOS {
 	case "darwin", "ios":
-		home := environmentValue(environment, "HOME")
+		home := getenv("HOME")
 		if home == "" {
 			return ""
 		}
@@ -82,9 +88,9 @@ func expressGoEnvFilePath(environment []string, workdir string) string {
 	case "windows", "plan9":
 		return ""
 	default:
-		dir = environmentValue(environment, "XDG_CONFIG_HOME")
+		dir = getenv("XDG_CONFIG_HOME")
 		if dir == "" {
-			home := environmentValue(environment, "HOME")
+			home := getenv("HOME")
 			if home == "" {
 				return ""
 			}
@@ -94,6 +100,25 @@ func expressGoEnvFilePath(environment []string, workdir string) string {
 		}
 	}
 	return filepath.Join(dir, "go", "env")
+}
+
+// goEnvValue returns the effective value of key as cmd/go reads it: the
+// environment variable when non-empty, else the last value in the go env file
+// (GOENV or the user config directory's go/env). A missing or unreadable go
+// env file yields "", matching cmd/go/internal/cfg.readEnvFile.
+func goEnvValue(getenv func(string) string, workdir, key string) string {
+	if value := getenv(key); value != "" {
+		return value
+	}
+	path := goEnvFilePath(getenv, workdir)
+	if path == "" {
+		return ""
+	}
+	body, _, err := readStableExpressInput(path)
+	if err != nil {
+		return ""
+	}
+	return goEnvFileValue(body, key)
 }
 
 // goEnvFileValue returns the last value of key in a go env file body.

@@ -67,6 +67,14 @@ func TestRemoteWorkIneligibleReason(t *testing.T) {
 		{"c-archive", pure, []string{"go", "build", "-buildmode=c-archive", "-o", "x.a", "."}, nil, "argument -buildmode=c-archive also writes a C header"},
 		{"GOFLAGS c-shared", pure, []string{"go", "build", "-o", "x.so", "."}, map[string]string{"GOFLAGS": "-buildmode=c-shared"}, "-buildmode=c-shared also writes a C header"},
 		{"command line overrides GOFLAGS build mode", pure, []string{"go", "build", "-buildmode", "exe", "-o", "x", "."}, map[string]string{"GOFLAGS": "-buildmode=c-shared"}, ""},
+		{"go env file modfile in GOFLAGS", pure, []string{"go", "build", "-o", "x", "."}, map[string]string{"GOENV": writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "mod.env"), "GOFLAGS=-modfile=/tmp/alt.mod\n")}, "GOFLAGS -modfile names a local file"},
+		{"go env file test profile in GOFLAGS", pure, []string{"go", "test", "./..."}, map[string]string{"GOENV": writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "prof.env"), "GOFLAGS=-memprofile=m.out\n")}, "GOFLAGS -memprofile makes go test write a file"},
+		{"go env file c-shared in GOFLAGS", pure, []string{"go", "build", "-o", "x.so", "."}, map[string]string{"GOENV": writeTestGoEnvFile(t, filepath.Join(t.TempDir(), "cshared.env"), "GOFLAGS=-buildmode=c-shared\n")}, "-buildmode=c-shared also writes a C header"},
+		{"GOENV=off ignores go env file GOFLAGS", pure, []string{"go", "test", "./..."}, map[string]string{"GOENV": "off", "HOME": func() string {
+			h := t.TempDir()
+			writeTestGoEnvFile(t, defaultTestGoEnvPath(h), "GOFLAGS=-memprofile=m.out\n")
+			return h
+		}()}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
