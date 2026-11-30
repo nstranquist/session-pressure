@@ -195,10 +195,13 @@ func RecordCommandResult(action string, started time.Time, exit int, gateNotSati
 	}
 	now := time.Now().UTC()
 	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, now))
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
 	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		info, err = os.Lstat(dir)
+	}
 	if err != nil {
 		return err
 	}
@@ -226,9 +229,16 @@ func RecordCommandResult(action string, started time.Time, exit int, gateNotSati
 		return err
 	}
 	hour := now.Truncate(time.Hour)
+	latencyCutoff := hour.Add(-48 * time.Hour)
 	retained := state.Buckets[:0]
 	for _, b := range state.Buckets {
 		if !b.Hour.Before(hour.Add(-35 * 24 * time.Hour)) {
+			// Retain Attempted/Written/Failed counts across the full 35-day window,
+			// but drop per-call latency samples older than 48h so shard JSON files
+			// stay compact on every marshal/unmarshal cycle.
+			if b.Hour.Before(latencyCutoff) {
+				b.LatencyUS = nil
+			}
 			retained = append(retained, b)
 		}
 	}
@@ -333,11 +343,17 @@ func writeState(path string, state writerState) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".health-")
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
 	_, err = f.Write(raw)
 	closeErr := f.Close()
 	if err != nil {
@@ -346,9 +362,13 @@ func writeState(path string, state writerState) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	// Atomic CreateTemp + Rename preserves process-crash gap accounting without
-	// paying per-invocation APFS fsync barriers on command telemetry.
-	return os.Rename(f.Name(), path)
+	// Atomic write + rename preserves process-crash gap accounting without
+	// paying per-invocation APFS fsync barriers or post-rename ENOENT unlinks.
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 func ReadProductWriterHealthSince(since time.Time) CLIWriterHealthReport {
 	// The source field states the exact authority. Absence or corruption is

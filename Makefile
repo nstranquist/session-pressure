@@ -1,4 +1,5 @@
 GO ?= go
+GO_BUILD_FLAGS ?= -trimpath -ldflags="-s -w"
 PREFIX ?= $(CURDIR)/bin
 
 .PHONY: test race vet fmt build desktop-test desktop-gpui publish-ready secret-scan public-hygiene init release-promote release-promote-dry-run
@@ -24,13 +25,13 @@ desktop-gpui:
 
 build:
 	mkdir -p $(PREFIX)
-	$(GO) build -o $(PREFIX)/session-pressure ./cmd/session-pressure
-	$(GO) build -o $(PREFIX)/session-pressure-api ./cmd/session-pressure-api
-	$(GO) build -o $(PREFIX)/session-pressure-helper ./cmd/session-pressure-helper
-	$(GO) build -o $(PREFIX)/gocache-lru ./cmd/gocache-lru
-	$(GO) build -o $(PREFIX)/gaterunner-fleet ./cmd/gaterunner-fleet
-	$(GO) build -o $(PREFIX)/session-pressure-release ./scripts/release
-	$(GO) build -o $(PREFIX)/session-pressure-release-cc ./scripts/release-cc
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/session-pressure ./cmd/session-pressure
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/session-pressure-api ./cmd/session-pressure-api
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/session-pressure-helper ./cmd/session-pressure-helper
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/gocache-lru ./cmd/gocache-lru
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/gaterunner-fleet ./cmd/gaterunner-fleet
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/session-pressure-release ./scripts/release
+	$(GO) build $(GO_BUILD_FLAGS) -o $(PREFIX)/session-pressure-release-cc ./scripts/release-cc
 
 secret-scan:
 	@if command -v gitleaks >/dev/null 2>&1; then gitleaks detect --source . --no-git --redact; else echo "gitleaks not installed; skipped"; fi

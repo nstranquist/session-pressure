@@ -175,6 +175,18 @@ func build(out, platform string) error {
 	return buildInDir("", out, platform)
 }
 
+// releaseBuildArgs returns the `go build` arguments for one release artifact.
+// It strips symbol and DWARF tables (-s -w) so resident binaries stay well
+// below the 12 MiB audit target, while honoring an explicit -ldflags passed
+// through GOFLAGS (for example Linux cross-builds with -linkmode=external).
+func releaseBuildArgs(outPath, pkg, goflags string) []string {
+	args := []string{"build", "-trimpath", "-buildvcs=true"}
+	if !strings.Contains(goflags, "-ldflags") {
+		args = append(args, "-ldflags=-s -w")
+	}
+	return append(args, "-o", outPath, pkg)
+}
+
 func buildInDir(workDir, out, platform string) error {
 	parts := strings.Split(platform, "/")
 	if len(parts) != 2 || (parts[0] != "darwin" && parts[0] != "linux") || (parts[1] != "arm64" && parts[1] != "amd64") {
@@ -218,7 +230,7 @@ func buildInDir(workDir, out, platform string) error {
 		if name == "session-pressure-release" {
 			pkg = "./scripts/release"
 		}
-		c := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-o", filepath.Join(abs, name), pkg)
+		c := exec.Command("go", releaseBuildArgs(filepath.Join(abs, name), pkg, os.Getenv("GOFLAGS"))...)
 		if workDir != "" {
 			c.Dir = workDir
 		}

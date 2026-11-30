@@ -400,3 +400,16 @@ func TestObserveRejectsUnboundedSamplingInterval(t *testing.T) {
 		t.Fatal("day-long sampling gaps accepted")
 	}
 }
+
+func TestReleaseBuildArgsStripsSymbolsUnlessCallerSetsLDFlags(t *testing.T) {
+	got := releaseBuildArgs("/tmp/out/session-pressure-helper", "./cmd/session-pressure-helper", "")
+	want := []string{"build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", "/tmp/out/session-pressure-helper", "./cmd/session-pressure-helper"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("default build args = %v, want %v", got, want)
+	}
+	gotCross := releaseBuildArgs("/tmp/out/session-pressure-helper", "./cmd/session-pressure-helper", "'-ldflags=-s -w -linkmode=external'")
+	wantCross := []string{"build", "-trimpath", "-buildvcs=true", "-o", "/tmp/out/session-pressure-helper", "./cmd/session-pressure-helper"}
+	if strings.Join(gotCross, "|") != strings.Join(wantCross, "|") {
+		t.Fatalf("cross build args = %v, want %v", gotCross, wantCross)
+	}
+}

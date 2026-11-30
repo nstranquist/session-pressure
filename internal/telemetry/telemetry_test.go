@@ -224,3 +224,58 @@ func TestAuthorityTimeoutIsVisibleInsteadOfZeroLoss(t *testing.T) {
 		t.Fatalf("%+v", h)
 	}
 }
+
+func TestPrunesAgedLatencySlicesWhilePreservingCounts(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	t.Setenv("NDEV_PRESSURE_WRAPPER", "")
+	t.Setenv("NDEV_TELEMETRY", "1")
+	now := time.Now().UTC()
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, now))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shard := (uint64(os.Getpid()) + writerSequence.Load()) % 64
+	health := filepath.Join(dir, fmt.Sprintf(".writer-health-s%02d.json", shard))
+	agedHour := now.Truncate(time.Hour).Add(-72 * time.Hour)
+	recentHour := now.Truncate(time.Hour).Add(-2 * time.Hour)
+	seed := writerState{
+		SchemaVersion: 1,
+		StartedAt:     agedHour,
+		Buckets: []bucket{
+			{Hour: agedHour, Attempted: 5, Written: 5, LatencyUS: []int64{100, 200, 300}},
+			{Hour: recentHour, Attempted: 2, Written: 2, LatencyUS: []int64{400, 500}},
+		},
+	}
+	if err := writeState(health, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCommand("status", now, 0); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got writerState
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	var sawAged, sawRecent bool
+	for _, b := range got.Buckets {
+		if b.Hour.Equal(agedHour) {
+			sawAged = true
+			if b.Attempted != 5 || b.Written != 5 || len(b.LatencyUS) != 0 {
+				t.Fatalf("aged bucket counts/latencies = %+v", b)
+			}
+		}
+		if b.Hour.Equal(recentHour) {
+			sawRecent = true
+			if len(b.LatencyUS) != 2 {
+				t.Fatalf("recent bucket latencies dropped: %+v", b)
+			}
+		}
+	}
+	if !sawAged || !sawRecent {
+		t.Fatalf("missing expected buckets: aged=%t recent=%t", sawAged, sawRecent)
+	}
+}

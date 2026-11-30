@@ -29,6 +29,28 @@ func BenchmarkDurableCommandWriter(b *testing.B) {
 	b.ReportMetric(float64(h.LatencyMaxUS), "writer-max-us")
 }
 
+func BenchmarkDurableCommandWriterParallel(b *testing.B) {
+	b.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", b.TempDir())
+	b.Setenv("NDEV_PRESSURE_WRAPPER", "")
+	b.Setenv("NDEV_TELEMETRY", "1")
+	since := time.Now().Add(-time.Minute)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := RecordCommand("status", time.Now(), 0); err != nil {
+				b.Error(err)
+			}
+		}
+	})
+	b.StopTimer()
+	h := ReadProductWriterHealthSince(since)
+	if !h.Known || h.Attempted != int64(b.N) || h.Written != int64(b.N) || h.Failed != 0 || h.Gaps != 0 {
+		b.Fatalf("writer health: %+v", h)
+	}
+	b.ReportMetric(float64(h.LatencyP95US), "writer-p95-us")
+	b.ReportMetric(float64(h.LatencyMaxUS), "writer-max-us")
+}
+
 // Isolate storage barriers on the same filesystem as the full writer. These
 // measurements distinguish a slow durable flush from lock or accounting work.
 func BenchmarkWriterStorageStages(b *testing.B) {
