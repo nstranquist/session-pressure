@@ -235,9 +235,9 @@ func cmdSessionPressureWork(g *Flags, args []string) int {
 			case args[i] == "--no-runners":
 				probeRunners = false
 			case args[i] == "--window" && i+1 < len(args):
-				parsed, err := time.ParseDuration(args[i+1])
+				parsed, err := parseHumanDuration(args[i+1])
 				if err != nil || parsed <= 0 || parsed > 7*24*time.Hour {
-					return sessionPressureError("work placement --window must be a duration up to 168h", 2)
+					return sessionPressureError("work placement --window must be a duration up to 7d (168h)", 2)
 				}
 				window = parsed
 				i++
@@ -273,12 +273,12 @@ func cmdSessionPressureWork(g *Flags, args []string) int {
 		window := 24 * time.Hour
 		if len(args) > 0 {
 			if len(args) != 2 || args[0] != "--since" {
-				return sessionPressureError("work evaluate accepts only --since DURATION (for example, 168h for seven days)", 2)
+				return sessionPressureError("work evaluate accepts only --since DURATION (for example, 7d or 168h)", 2)
 			}
 			var err error
-			window, err = time.ParseDuration(args[1])
+			window, err = parseHumanDuration(args[1])
 			if err != nil || window <= 0 {
-				return sessionPressureError("work evaluate --since must be a positive duration such as 24h or 168h", 2)
+				return sessionPressureError("work evaluate --since must be a positive duration such as 24h, 7d, or 1w", 2)
 			}
 		}
 		since := time.Now().Add(-window)
@@ -557,9 +557,9 @@ func cmdSessionPressureWorkHistory(g *Flags, dir string, args []string) int {
 			if index >= len(args) {
 				return sessionPressureError("work history --since requires a duration", 2)
 			}
-			duration, err := time.ParseDuration(args[index])
+			duration, err := parseHumanDuration(args[index])
 			if err != nil || duration <= 0 {
-				return sessionPressureError("work history --since must be a positive duration such as 24h", 2)
+				return sessionPressureError("work history --since must be a positive duration such as 24h, 7d, or 1w", 2)
 			}
 			filter.Since = time.Now().Add(-duration)
 		case "--limit":
@@ -825,9 +825,9 @@ func parseWorkSummaryArgs(args []string, label string) (workSummaryOptions, erro
 			if len(args) < 2 {
 				return workSummaryOptions{}, fmt.Errorf("%s --since requires a duration", label)
 			}
-			duration, err := time.ParseDuration(args[1])
+			duration, err := parseHumanDuration(args[1])
 			if err != nil || duration <= 0 {
-				return workSummaryOptions{}, fmt.Errorf("%s --since must be a positive duration such as 24h", label)
+				return workSummaryOptions{}, fmt.Errorf("%s --since must be a positive duration such as 24h, 7d, or 1w", label)
 			}
 			options.since = time.Now().Add(-duration)
 			args = args[2:]

@@ -209,9 +209,9 @@ func cmdSessionPressureAudit(g *Flags, args []string) int {
 			if index >= len(args) {
 				return sessionPressureError("--since requires a duration", 2)
 			}
-			parsed, err := time.ParseDuration(args[index])
+			parsed, err := parseHumanDuration(args[index])
 			if err != nil || parsed <= 0 || parsed > 30*24*time.Hour {
-				return sessionPressureError("--since must be between 1ns and 720h", 2)
+				return sessionPressureError("--since must be between 1ns and 30d (720h)", 2)
 			}
 			sinceDuration = parsed
 		default:

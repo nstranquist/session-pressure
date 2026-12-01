@@ -289,9 +289,9 @@ func cmdSessionPressureIOHistory(g *Flags, args []string) int {
 			if index >= len(args) {
 				return sessionPressureError("io history --since requires a duration", 2)
 			}
-			value, err := time.ParseDuration(args[index])
+			value, err := parseHumanDuration(args[index])
 			if err != nil || value <= 0 || value > 30*24*time.Hour {
-				return sessionPressureError("io history --since must be between 1ns and 720h", 2)
+				return sessionPressureError("io history --since must be between 1ns and 30d (720h)", 2)
 			}
 			sinceDuration = value
 		case "--full":
@@ -417,7 +417,7 @@ func cmdSessionPressureIOTrace(g *Flags, args []string) int {
 			if index >= len(args) {
 				return sessionPressureError("io trace --duration requires a duration", 2)
 			}
-			value, err := time.ParseDuration(args[index])
+			value, err := parseHumanDuration(args[index])
 			if err != nil || value < 5*time.Second || value > 30*time.Second {
 				return sessionPressureError("io trace --duration must be between 5s and 30s", 2)
 			}

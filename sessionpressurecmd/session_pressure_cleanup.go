@@ -428,7 +428,7 @@ func cmdSessionPressureCleanupClaimAcquire(g *Flags, store *hostcleanup.ClaimSto
 	if !kind.Valid() {
 		return sessionPressureError("invalid cleanup claim kind "+strconv.Quote(*kindValue), 2)
 	}
-	ttl, err := time.ParseDuration(*ttlValue)
+	ttl, err := parseHumanDuration(*ttlValue)
 	if err != nil {
 		return sessionPressureError("invalid claim TTL: "+err.Error(), 2)
 	}

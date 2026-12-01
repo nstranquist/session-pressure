@@ -105,7 +105,7 @@ func parsePressureSelfTestArgs(args []string) (pressureSelfTestOptions, error) {
 			if args[1] == "0" {
 				options.wait = 0
 			} else {
-				wait, err := time.ParseDuration(args[1])
+				wait, err := parseHumanDuration(args[1])
 				if err != nil || wait <= 0 {
 					return pressureSelfTestOptions{}, errPressureSelfTestUsage
 				}

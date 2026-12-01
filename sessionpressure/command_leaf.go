@@ -17,6 +17,8 @@ func CommandLeaf(args []string) string {
 	switch sub {
 	case "help", "--help", "-h":
 		return "help"
+	case "version", "--version", "-V":
+		return "version"
 	case "capabilities", "snapshot", "check", "doctor", "status", "self-test", "telemetry", "idle", "audit", "board":
 		return sub
 	case "processes":
@@ -112,7 +114,7 @@ func CommandLeafFromCLIArgs(args []string) string {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			if (arg == "--help" || arg == "-h") && len(path) >= 2 && path[0] == "session" && path[1] == "pressure" {
+			if (arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V") && len(path) >= 2 && path[0] == "session" && path[1] == "pressure" {
 				path = append(path, arg)
 				continue
 			}

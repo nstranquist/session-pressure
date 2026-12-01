@@ -119,7 +119,7 @@ func cmdSessionPressureProcesses(g *Flags, args []string) int {
 		if len(args) < 5 || args[1] != "--timeout" || args[3] != "--" {
 			return sessionPressureError("processes run requires --timeout D -- COMMAND [ARGS...]", 2)
 		}
-		duration, err := time.ParseDuration(args[2])
+		duration, err := parseHumanDuration(args[2])
 		if err != nil || duration <= 0 || duration > time.Hour {
 			return sessionPressureError("--timeout must be positive and at most 1h", 2)
 		}

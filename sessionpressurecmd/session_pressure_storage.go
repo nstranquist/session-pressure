@@ -1078,7 +1078,7 @@ func cmdSessionPressureStorageHistory(g *Flags, args []string) int {
 			if index >= len(args) {
 				return sessionPressureError("storage history --since requires a duration", 2)
 			}
-			duration, err := time.ParseDuration(args[index])
+			duration, err := parseHumanDuration(args[index])
 			if err != nil || duration <= 0 {
 				return sessionPressureError("storage history --since must be a positive duration", 2)
 			}

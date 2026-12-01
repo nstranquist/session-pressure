@@ -38,7 +38,9 @@ func TestPressureWorkEvaluateUsesRequestedWindow(t *testing.T) {
 		window string
 	}{
 		{"default", []string{"evaluate"}, 1, "24h0m0s"},
-		{"seven-day", []string{"evaluate", "--since", "168h"}, 2, "168h0m0s"},
+		{"seven-day-hours", []string{"evaluate", "--since", "168h"}, 2, "168h0m0s"},
+		{"seven-day-days", []string{"evaluate", "--since", "7d"}, 2, "168h0m0s"},
+		{"one-week", []string{"evaluate", "--since", "1w"}, 2, "168h0m0s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rc, out, stderr := captureMainOutput(t, func() int { return cmdSessionPressureWork(&Flags{JSON: true}, tc.args) })
@@ -63,7 +65,7 @@ func TestPressureWorkEvaluateUsesRequestedWindow(t *testing.T) {
 
 func TestPressureWorkEvaluateRejectsInvalidWindow(t *testing.T) {
 	t.Setenv(sessionpressure.DataDirEnv, t.TempDir())
-	for _, args := range [][]string{{"--since"}, {"--since", "0s"}, {"--since", "-1h"}, {"--since", "7d"}, {"--since", "1h", "extra"}, {"--full"}} {
+	for _, args := range [][]string{{"--since"}, {"--since", "0s"}, {"--since", "-1h"}, {"--since", "-7d"}, {"--since", "7x"}, {"--since", "1h", "extra"}, {"--full"}} {
 		rc, _, stderr := captureMainOutput(t, func() int { return cmdSessionPressureWork(&Flags{JSON: true}, append([]string{"evaluate"}, args...)) })
 		if rc != 2 || !strings.Contains(stderr, "work evaluate") {
 			t.Fatalf("args=%v rc=%d stderr=%q", args, rc, stderr)

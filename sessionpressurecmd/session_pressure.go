@@ -21,6 +21,7 @@ Protect the Mac from sustained host and storage pressure caused by concurrent wo
 Monitoring is observe-only until policy enable is run explicitly.
 
 Subcommands:
+  version, --version               Show product version and source revision
   capabilities                     Show executing product identity and supported operations
   snapshot                         Sample host/process-tree pressure without writing telemetry
   check                            Evaluate whether a canonical agent launch is admitted
@@ -127,6 +128,8 @@ func cmdSessionPressure(g *Flags, args []string) int {
 		args = args[1:]
 	}
 	switch sub {
+	case "version", "--version", "-V":
+		return cmdSessionPressureVersion(g, args)
 	case "capabilities":
 		if len(args) != 0 {
 			return sessionPressureError("capabilities takes no arguments", 2)
@@ -182,8 +185,28 @@ func cmdSessionPressure(g *Flags, args []string) int {
 	default:
 		// Top agent-misuse cluster (session.pressure invalid_input): list the
 		// primary leaves so agents stop probing with invented verbs/flags.
-		return sessionPressureError("unknown subcommand "+strconv.Quote(sub)+"; try: session-pressure --help (status|doctor|work|policy|monitor|snapshot|check|audit|recovery|telemetry|idle|cleanup|artifact|storage|io|api|identity)", 2)
+		return sessionPressureError("unknown subcommand "+strconv.Quote(sub)+"; try: session-pressure --help (status|doctor|work|policy|monitor|snapshot|check|audit|recovery|telemetry|idle|cleanup|artifact|storage|io|api|identity|version)", 2)
 	}
+}
+
+func cmdSessionPressureVersion(g *Flags, args []string) int {
+	if len(args) != 0 {
+		return sessionPressureError("version takes no arguments", 2)
+	}
+	rev := sessionpressure.SourceRevision()
+	payload := map[string]any{
+		"ok":      true,
+		"action":  "version",
+		"version": sessionpressure.Version,
+	}
+	text := fmt.Sprintf("session-pressure %s\n", sessionpressure.Version)
+	if rev != "" {
+		shortRev := sessionpressure.ShortRevision(rev)
+		payload["source_revision"] = rev
+		payload["short_revision"] = shortRev
+		text = fmt.Sprintf("session-pressure %s (%s)\n", sessionpressure.Version, shortRev)
+	}
+	return emitPressure(g, payload, text, 0)
 }
 
 type pressureRuntime struct {
@@ -677,9 +700,9 @@ func cmdSessionPressureTelemetry(g *Flags, args []string) int {
 			if i >= len(args) {
 				return sessionPressureError("--since requires a duration", 2)
 			}
-			duration, err := time.ParseDuration(args[i])
+			duration, err := parseHumanDuration(args[i])
 			if err != nil || duration <= 0 {
-				return sessionPressureError("--since must be a positive duration such as 24h", 2)
+				return sessionPressureError("--since must be a positive duration such as 24h, 7d, or 1w", 2)
 			}
 			since = time.Now().Add(-duration)
 		default:
@@ -740,9 +763,9 @@ func cmdSessionPressureIdle(g *Flags, args []string) int {
 			if i >= len(args) {
 				return sessionPressureError("--min-age requires a duration", 2)
 			}
-			value, err := time.ParseDuration(args[i])
+			value, err := parseHumanDuration(args[i])
 			if err != nil {
-				return sessionPressureError("--min-age must be a duration such as 12h", 2)
+				return sessionPressureError("--min-age must be a duration such as 12h or 7d", 2)
 			}
 			criteria.MinAge = value
 		case "--max-cpu":

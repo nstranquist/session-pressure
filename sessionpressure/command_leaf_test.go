@@ -8,6 +8,9 @@ func TestCommandLeafVocabulary(t *testing.T) {
 		want string
 	}{
 		{nil, "snapshot"},
+		{[]string{"version"}, "version"},
+		{[]string{"--version"}, "version"},
+		{[]string{"-V"}, "version"},
 		{[]string{"board"}, "board"},
 		{[]string{"work", "stats"}, "work.stats"},
 		{[]string{"work", "run"}, "work.run"},
@@ -34,6 +37,9 @@ func TestCommandLeafFromCLIArgsStopsAtDelimiter(t *testing.T) {
 	})
 	if got != "work.run" {
 		t.Fatalf("got %q", got)
+	}
+	if CommandLeafFromCLIArgs([]string{"session", "pressure", "--version"}) != "version" {
+		t.Fatal("session pressure --version should resolve to version leaf")
 	}
 	if CommandLeafFromCLIArgs([]string{"catalog", "search"}) != "" {
 		t.Fatal("non-pressure path should be empty")
