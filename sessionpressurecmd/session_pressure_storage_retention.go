@@ -504,6 +504,9 @@ func inspectGoBuildCappedProvider(dir, max string, envErr error, measure bool) s
 }
 
 func retentionProviderReport(id, summary, path string, evidence storageRetentionEvidence, err error) storageProviderReport {
+	if evidence.Stores == nil {
+		evidence.Stores = []storageRetentionStore{}
+	}
 	report := storageProviderReport{
 		ID:                id,
 		Classification:    storageProviderOperator,

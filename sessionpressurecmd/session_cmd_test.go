@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nstranquist/session-pressure/internal/operationcontract"
+	"github.com/nstranquist/session-pressure/outputcontract"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -484,7 +484,7 @@ func TestCmdSessionPressureJSONConformsToGeneratedOutputContract(t *testing.T) {
 			if rc != wantRC {
 				t.Fatalf("cmdSession(%v) rc=%d want=%d stderr=%s", args, rc, wantRC, stderr)
 			}
-			if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+			if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 				t.Fatalf("cmdSession(%v) output contract: %v\n%s", args, err, stdout)
 			}
 		})

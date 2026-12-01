@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nstranquist/session-pressure/internal/operationcontract"
+	"github.com/nstranquist/session-pressure/outputcontract"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -108,7 +108,7 @@ func TestCmdSessionPressureIdlePersistsIntentBeforeReapAndResultAfter(t *testing
 	if rc != 0 || stderr != "" {
 		t.Fatalf("rc=%d stdout=%q stderr=%q", rc, stdout, stderr)
 	}
-	if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+	if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 		t.Fatalf("idle apply output contract: %v\n%s", err, stdout)
 	}
 	if len(actions) != 2 || actions[1].Kind != "manual_idle_tree_reap" || actions[1].Result != "tree_exit_confirmed" {

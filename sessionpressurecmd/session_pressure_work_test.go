@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nstranquist/session-pressure/internal/operationcontract"
+	"github.com/nstranquist/session-pressure/outputcontract"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -90,7 +90,7 @@ func TestPressureWorkStatsDefaultsToBoundedContractProjection(t *testing.T) {
 	if len(stdout) >= 8192 || string(payload["output_scope"]) != `"compact"` || len(payload["calibration"]) != 0 {
 		t.Fatalf("default work stats was not compact (%d bytes): %s", len(stdout), stdout)
 	}
-	if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+	if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 		t.Fatalf("work stats output contract: %v\n%s", err, stdout)
 	}
 }
@@ -109,7 +109,7 @@ func TestPressureWorkReportDefaultsToBoundedContractProjection(t *testing.T) {
 	if len(stdout) >= 4096 || string(payload["output_scope"]) != `"compact"` {
 		t.Fatalf("default work report was not compact (%d bytes): %s", len(stdout), stdout)
 	}
-	if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+	if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 		t.Fatalf("work report output contract: %v\n%s", err, stdout)
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nstranquist/session-pressure/internal/operationcontract"
+	"github.com/nstranquist/session-pressure/outputcontract"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -137,7 +137,7 @@ func TestCmdSessionPressureSelfTestRunsImmutableHelperPath(t *testing.T) {
 	if len(stdout) >= 8192 || string(projection["output_scope"]) != `"compact"` || len(projection["policy"]) != 0 || len(projection["latest_monitor"]) != 0 {
 		t.Fatalf("default self-test was not compact (%d bytes): %s", len(stdout), stdout)
 	}
-	if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+	if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 		t.Fatalf("self-test output contract: %v\n%s", err, stdout)
 	}
 }
@@ -178,7 +178,7 @@ func TestCmdSessionPressureSelfTestDoesNotProbeUnreadyResident(t *testing.T) {
 	if rc != 1 || calls != 0 || !strings.Contains(stdout, "not daily-driver ready") {
 		t.Fatalf("rc=%d calls=%d output=%s", rc, calls, stdout)
 	}
-	if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+	if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 		t.Fatalf("failure output contract: %v\n%s", err, stdout)
 	}
 }
@@ -212,7 +212,7 @@ func TestCmdSessionPressureSelfTestMonitorScopeProbesObserveOnlyResident(t *test
 	if !payload.OK || payload.ReadinessScope != "monitor" || !payload.Health.MonitorHealthy || payload.Health.DailyDriverReady {
 		t.Fatalf("unexpected monitor-scope payload: %+v", payload)
 	}
-	if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+	if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
 		t.Fatalf("monitor-scope output contract: %v\n%s", err, stdout)
 	}
 }

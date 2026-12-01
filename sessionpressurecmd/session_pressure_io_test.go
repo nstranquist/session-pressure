@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nstranquist/session-pressure/internal/operationcontract"
+	"github.com/nstranquist/session-pressure/outputcontract"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -99,7 +99,7 @@ func TestCmdSessionPressureIOReadContractsAndPrivacy(t *testing.T) {
 			if rc != 0 || stderr != "" {
 				t.Fatalf("cmdSessionPressure(%v) rc=%d stderr=%q\n%s", args[1:], rc, stderr, stdout)
 			}
-			if err := operationcontract.ValidateOutputJSON(operationcontract.All(), "nicos.session.pressure-result.v1", []byte(stdout)); err != nil {
+			if err := outputcontract.ValidateOutputJSON("nicos.session.pressure-io-result.v1", []byte(stdout)); err != nil {
 				t.Fatalf("cmdSessionPressure(%v) output contract: %v\n%s", args[1:], err, stdout)
 			}
 			if len(stdout) > 12*1024 {

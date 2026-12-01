@@ -87,6 +87,11 @@ func BuildWorkCalibrationReport(events []WorkEvent, since, generatedAt time.Time
 	report.ExpressBuildShare = share(report.ExpressBuildOps, report.ExpressBuildOps+report.FullBuildOps)
 
 	report.HostCohorts = map[string]int{}
+	report.CacheRefusals = []WorkCalibrationOutcome{}
+	report.Outcomes = []WorkCalibrationOutcome{}
+	if report.ByClass == nil {
+		report.ByClass = []WorkClassStats{}
+	}
 	refusals := map[string]int{}
 	for _, event := range events {
 		if event.Timestamp.Before(since) || event.Timestamp.After(generatedAt) {
