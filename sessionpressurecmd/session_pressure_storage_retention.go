@@ -30,14 +30,18 @@ const (
 	storageBinaryRevisionsRetain      = 3
 	storageBinaryRevisionsRetainClean = 1
 	storageTursoBackupsRetain         = 2
+	storageNativeCacheDefaultMaxBytes = int64(8) << 30
+	storageNativeCacheMaxBytesEnv     = "NDEV_NATIVE_CACHE_MAX_BYTES"
+	storageNativeCacheRetentionAge    = 14 * 24 * time.Hour
 )
 
 var (
-	storageRevisionFilePattern  = regexp.MustCompile(`^sha256-[0-9a-f]{64}$`)
-	storageReleaseDirPattern    = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	storageTursoDayPattern      = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	storageGoOrphanPattern      = regexp.MustCompile(`^go-build-.+-(\d+)$`)
-	storageRevisionPinReference = regexp.MustCompile(`/\.local/bin/\.[A-Za-z0-9._-]+/(sha256-[0-9a-f]{64}|[0-9a-f]{40})`)
+	storageRevisionFilePattern   = regexp.MustCompile(`^sha256-[0-9a-f]{64}$`)
+	storageReleaseDirPattern     = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	storageTursoDayPattern       = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	storageGoOrphanPattern       = regexp.MustCompile(`^go-build-.+-(\d+)$`)
+	storageNativeCacheKeyPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	storageRevisionPinReference  = regexp.MustCompile(`/\.local/bin/\.[A-Za-z0-9._-]+/(sha256-[0-9a-f]{64}|[0-9a-f]{40})`)
 )
 
 // Test seams.
@@ -541,6 +545,125 @@ func storageRetentionMinAge(minAgeSeconds int) time.Duration {
 	return minAge
 }
 
+func storageNativeCacheMaxBytes() int64 {
+	if raw := strings.TrimSpace(os.Getenv(storageNativeCacheMaxBytesEnv)); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return storageNativeCacheDefaultMaxBytes
+}
+
+func storageNativeCacheLockHeld(lockPath string) bool {
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+func planCommittedBuildNativeCache(root string, maxBytes int64, now time.Time, minAge time.Duration) storageRetentionEvidence {
+	evidence := storageRetentionEvidence{
+		SchemaVersion: storageRetentionSchema,
+		Rule:          fmt.Sprintf("keep newest entry, entries within %d bytes LRU cap, entries younger than %s, and actively locked builds; remove older overflow or >14d entries", maxBytes, minAge),
+		Stores:        []storageRetentionStore{},
+	}
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return evidence
+	}
+	store := storageRetentionStore{Root: root, Protected: map[string]string{}}
+	if err != nil {
+		store.Error = err.Error()
+		evidence.Stores = append(evidence.Stores, store)
+		return evidence
+	}
+	type cacheItem struct {
+		name    string
+		path    string
+		modTime time.Time
+		bytes   int64
+	}
+	var items []cacheItem
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !storageNativeCacheKeyPattern.MatchString(name) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		full := filepath.Join(root, name)
+		var size int64
+		if artInfo, statErr := os.Stat(filepath.Join(full, "artifact")); statErr == nil {
+			size += artInfo.Size()
+		}
+		if metaInfo, statErr := os.Stat(filepath.Join(full, "entry.json")); statErr == nil {
+			size += metaInfo.Size()
+		}
+		items = append(items, cacheItem{name: name, path: full, modTime: info.ModTime(), bytes: size})
+	}
+	store.Entries = len(items)
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].modTime.Equal(items[j].modTime) {
+			return items[i].modTime.After(items[j].modTime)
+		}
+		return items[i].name < items[j].name
+	})
+
+	ttlCutoff := now.Add(-storageNativeCacheRetentionAge)
+	var keptBytes int64
+	for i, item := range items {
+		lockPath := filepath.Join(root, item.name+".lock")
+		if storageNativeCacheLockHeld(lockPath) {
+			store.Protected[item.path] = "locked:active_build"
+			store.Kept++
+			keptBytes += item.bytes
+			continue
+		}
+		if now.Sub(item.modTime) < minAge {
+			store.Protected[item.path] = "young"
+			store.Kept++
+			keptBytes += item.bytes
+			continue
+		}
+		if i == 0 {
+			store.Protected[item.path] = "newest"
+			store.Kept++
+			keptBytes += item.bytes
+			continue
+		}
+		expired := !item.modTime.After(ttlCutoff)
+		if !expired && (maxBytes <= 0 || keptBytes+item.bytes <= maxBytes) {
+			store.Protected[item.path] = "within_cap"
+			store.Kept++
+			keptBytes += item.bytes
+			continue
+		}
+		store.Candidates = append(store.Candidates, storageRetentionCandidate{
+			Path:    item.path,
+			Bytes:   item.bytes,
+			ModTime: item.modTime,
+			Dir:     true,
+		})
+		store.CandidateBytes += item.bytes
+	}
+	if len(store.Protected) == 0 {
+		store.Protected = nil
+	}
+	evidence.Stores = append(evidence.Stores, store)
+	evidence.CandidateCount = len(store.Candidates)
+	evidence.CandidateBytes = store.CandidateBytes
+	evidence.ProtectedCount = len(store.Protected)
+	return evidence
+}
+
 // inspectRetentionProviders appends the S2 providers. Retention providers
 // always measure their candidates: the sets are small and an unmeasured
 // retention provider was the 0-byte bug.
@@ -548,9 +671,11 @@ func inspectRetentionProviders(home string, minAgeSeconds int, measure bool) []s
 	minAge := storageRetentionMinAge(minAgeSeconds)
 	binaries, binariesErr := planBinaryRevisions(home, minAge)
 	turso := filepath.Join(home, ".local", "state", "turso-backups")
+	nativeCache := filepath.Join(home, ".nicos-dev", "committed-build", "native-cache", "v1")
 	reports := []storageProviderReport{
 		retentionProviderReport("binary-revisions", "Superseded installed binary revisions in ~/.local/bin stores", filepath.Join(home, ".local", "bin"), binaries, binariesErr),
 		retentionProviderReport("turso-backups", "Older Turso daily backup copies", turso, planTursoBackups(turso, storageTursoBackupsRetain), nil),
+		retentionProviderReport("committed-build-native-cache", "Cached remote native build artifacts exceeding the LRU cap or 14d TTL", nativeCache, planCommittedBuildNativeCache(nativeCache, storageNativeCacheMaxBytes(), storageRetentionNow(), minAge), nil),
 	}
 	for _, definition := range []struct{ id, summary, path string }{
 		{"nicos-dev-tmp", "ndev scratch files (retention 7 days; value review before removal)", filepath.Join(home, ".nicos-dev", "tmp")},
@@ -598,6 +723,9 @@ func executeRetentionProvider(ctx context.Context, providerID, home string, minA
 		evidence, err = planBinaryRevisions(home, storageRetentionMinAge(minAgeSeconds))
 	case "turso-backups":
 		evidence = planTursoBackups(filepath.Join(home, ".local", "state", "turso-backups"), storageTursoBackupsRetain)
+	case "committed-build-native-cache":
+		nativeCache := filepath.Join(home, ".nicos-dev", "committed-build", "native-cache", "v1")
+		evidence = planCommittedBuildNativeCache(nativeCache, storageNativeCacheMaxBytes(), storageRetentionNow(), storageRetentionMinAge(minAgeSeconds))
 	case "go-build-orphans":
 		gocache, capped, _, envErr := resolveGoCaches(home)
 		if envErr != nil {
@@ -627,6 +755,8 @@ func executeRetentionProvider(ctx context.Context, providerID, home string, minA
 			}
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				failures = append(failures, fmt.Errorf("remove %s: %w", candidate.Path, err))
+			} else if providerID == "committed-build-native-cache" {
+				_ = os.Remove(candidate.Path + ".lock")
 			}
 		}
 	}
@@ -641,13 +771,15 @@ func storageRetentionNameAllowed(providerID, name string) bool {
 		return storageTursoDayPattern.MatchString(name)
 	case "go-build-orphans":
 		return storageGoOrphanPattern.MatchString(name)
+	case "committed-build-native-cache":
+		return storageNativeCacheKeyPattern.MatchString(name)
 	}
 	return false
 }
 
 func storageIsRetentionProvider(id string) bool {
 	switch id {
-	case "binary-revisions", "turso-backups", "go-build-orphans":
+	case "binary-revisions", "turso-backups", "go-build-orphans", "committed-build-native-cache":
 		return true
 	}
 	return false

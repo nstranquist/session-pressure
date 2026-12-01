@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -243,5 +244,57 @@ func TestDeliveryGoCacheTrimReceipt(t *testing.T) {
 	}
 	if _, ok := readDeliveryGoCacheTrimBytes(receipt, "/b/go-build-cache"); ok {
 		t.Fatal("receipt for another dir accepted")
+	}
+}
+
+func TestCommittedBuildNativeCacheSelectsOverflowAndSkipsLockedAndYoung(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	mkEntry := func(hexChar string, age time.Duration, size int) string {
+		key := strings.Repeat(hexChar, 64)
+		dir := filepath.Join(root, key)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "artifact"), []byte(strings.Repeat("a", size)), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(dir, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+
+	kYoung := mkEntry("1", 10*time.Minute, 100)
+	kKeep := mkEntry("2", 3*time.Hour, 100)
+	kLocked := mkEntry("3", 4*time.Hour, 100)
+	kOverflow := mkEntry("4", 5*time.Hour, 100)
+	kExpired := mkEntry("5", 15*24*time.Hour, 10)
+
+	lockFile, err := os.OpenFile(filepath.Join(root, kLocked+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	evidence := planCommittedBuildNativeCache(root, 350, now, time.Hour)
+	got := candidatePaths(evidence)
+	if len(got) != 2 || !got[kOverflow] || !got[kExpired] {
+		t.Fatalf("candidates = %v, want {%s, %s}", got, kOverflow, kExpired)
+	}
+	for _, keep := range []string{kYoung, kKeep, kLocked} {
+		if got[keep] {
+			t.Fatalf("protected key %s selected as candidate", keep)
+		}
+	}
+	if reason := evidence.Stores[0].Protected[filepath.Join(root, kLocked)]; reason != "locked:active_build" {
+		t.Fatalf("locked protection reason = %q", reason)
 	}
 }

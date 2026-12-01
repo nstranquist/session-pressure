@@ -53,6 +53,7 @@ func StorageProviderContracts() []StorageProviderContract {
 		{ID: "mobile-sync", Classification: string(storageProviderReportOnly)},
 		{ID: "binary-revisions", Classification: string(storageProviderOperator)},
 		{ID: "turso-backups", Classification: string(storageProviderOperator)},
+		{ID: "committed-build-native-cache", Classification: string(storageProviderOperator)},
 		{ID: "nicos-dev-tmp", Classification: string(storageProviderReportOnly)},
 		{ID: "openbook-worktrees", Classification: string(storageProviderReportOnly)},
 		{ID: "docgraph-generations", Classification: string(storageProviderReportOnly)},

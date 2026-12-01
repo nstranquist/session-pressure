@@ -912,7 +912,7 @@ func executeStorageProvider(ctx context.Context, runtime pressureRuntime, provid
 		}
 	case "docker-reclaim":
 		runErr = storageRunDockerPrune(ctx)
-	case "binary-revisions", "turso-backups", "go-build-orphans":
+	case "binary-revisions", "turso-backups", "go-build-orphans", "committed-build-native-cache":
 		if home, homeErr := os.UserHomeDir(); homeErr != nil {
 			runErr = homeErr
 		} else {
