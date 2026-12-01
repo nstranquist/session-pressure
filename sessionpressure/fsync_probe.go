@@ -17,11 +17,12 @@ import (
 // synchronous settings. Go's File.Sync would issue F_FULLFSYNC on macOS,
 // which measures the drive cache flush, not the wait the stores see.
 //
-// On 2026-11-30 this wait reached 2 to 6.7 s for 100 minutes while a
-// fresh-file SQLite stress test ran, and stores with busy budgets under 5 s
-// failed. A stall comes in bursts of 1 to 8 s, and the resident samples
-// memory every 90 s when calm, so the probe runs on its own goroutine and
-// wakes the resident when a sync crosses the stall limit.
+// On 2026-11-30, while a fresh-file SQLite stress test ran, the slowest
+// sync of a minute took 1 s or more in 70 of 101 minutes, up to 6.7 s, and
+// stores with busy budgets under 5 s failed. A stall comes in bursts of 1 to
+// 8 s, and the resident samples memory every 90 s when calm, so the probe
+// runs on its own goroutine and wakes the resident when a sync crosses the
+// stall limit.
 const (
 	FsyncProbeFileName = "fsync-probe.dat"
 	fsyncProbeBytes    = 4096
