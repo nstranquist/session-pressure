@@ -52,7 +52,11 @@ pub struct BoardEnvelope {
     #[serde(default)]
     pub snapshot: Option<PressureSnapshot>,
     #[serde(default)]
+    pub snapshot_summary: Option<PressureSnapshot>,
+    #[serde(default)]
     pub latest_monitor: Option<PressureSnapshot>,
+    #[serde(default)]
+    pub latest_monitor_summary: Option<PressureSnapshot>,
     #[serde(default)]
     pub health: Option<StatusHealth>,
     #[serde(default)]
@@ -146,6 +150,55 @@ pub struct PressureSnapshot {
 impl PressureSnapshot {
     pub fn memory_used_percent(&self) -> i64 {
         (100 - self.free_percent).clamp(0, 100)
+    }
+
+    /// Overlay compact `board` summary fields while preserving full-hydration
+    /// inventories (agent trees, host consumers, storage totals) from prior reads.
+    pub fn applying_compact(&self, compact: PressureSnapshot) -> PressureSnapshot {
+        let mut merged = self.clone();
+        if compact.timestamp.is_some() {
+            merged.timestamp = compact.timestamp;
+        }
+        if compact.level != PressureLevel::Unknown {
+            merged.level = compact.level;
+        }
+        if !compact.reasons.is_empty() {
+            merged.reasons = compact.reasons;
+        } else if compact.level == PressureLevel::Normal {
+            merged.reasons.clear();
+        }
+        merged.free_percent = compact.free_percent;
+        if compact.physical_memory_mb > 0.0 {
+            merged.physical_memory_mb = compact.physical_memory_mb;
+        }
+        merged.swap_used_mb = compact.swap_used_mb;
+        if compact.swap_out_mb_per_s.is_some() {
+            merged.swap_out_mb_per_s = compact.swap_out_mb_per_s;
+        }
+        merged.swap_thrash_latched = compact.swap_thrash_latched;
+        if compact.logical_cpu_count > 0 {
+            merged.logical_cpu_count = compact.logical_cpu_count;
+        }
+        merged.host_cpu_percent = compact.host_cpu_percent;
+        if compact.host_cpu_available {
+            merged.host_cpu_available = true;
+        }
+        merged.agent_tree_count = compact.agent_tree_count;
+        merged.agent_rss_sum_mb = compact.agent_rss_sum_mb;
+        if compact.memory_momentum.is_some() {
+            merged.memory_momentum = compact.memory_momentum;
+        }
+        if compact.guard_rss_mb > 0.0 {
+            merged.guard_rss_mb = compact.guard_rss_mb;
+        }
+        merged.guard_budget_ok = compact.guard_budget_ok;
+        if compact.disk_write.is_some() {
+            merged.disk_write = compact.disk_write;
+        }
+        if compact.storage.is_some() {
+            merged.storage = compact.storage;
+        }
+        merged
     }
 }
 
@@ -1095,27 +1148,64 @@ pub struct PressureBoard {
 
 impl PressureBoard {
     pub fn from_envelope(env: BoardEnvelope, binary_path: String, live: bool) -> Self {
-        let snapshot = env
-            .snapshot
-            .or(env.latest_monitor)
-            .unwrap_or_default();
+        Self::default().merge_envelope(env, binary_path, live, true, &["idle", "telemetry"])
+    }
+
+    /// Merges a pane-scoped or compact `BoardEnvelope` onto the current board,
+    /// preserving inactive-pane detail that this read intentionally omitted.
+    pub fn merge_envelope(
+        &self,
+        env: BoardEnvelope,
+        binary_path: String,
+        live: bool,
+        full_status: bool,
+        included: &[&str],
+    ) -> Self {
+        let full_snap = env.snapshot.or(env.latest_monitor);
+        let compact_snap = env.snapshot_summary.or(env.latest_monitor_summary);
+        let snapshot = match (full_snap, compact_snap) {
+            (Some(full), _) => full,
+            (None, Some(compact)) if !full_status && self.snapshot.physical_memory_mb > 0.0 => {
+                self.snapshot.applying_compact(compact)
+            }
+            (None, Some(compact)) => compact,
+            (None, None) => self.snapshot.clone(),
+        };
+        let requested_idle = included.contains(&"idle");
+        let requested_telemetry = included.contains(&"telemetry");
         Self {
             snapshot,
-            health: env.health,
-            coverage: env.coverage,
-            admission: env.admission,
-            policy: env.policy,
-            policy_path: env.policy_path,
-            work: env.work,
-            launchd: env.launchd,
-            doctor: env.doctor,
-            calibration: env.calibration,
+            health: env.health.or_else(|| self.health.clone()),
+            coverage: env.coverage.or_else(|| self.coverage.clone()),
+            admission: env.admission.or_else(|| self.admission.clone()),
+            policy: env.policy.or_else(|| self.policy.clone()),
+            policy_path: env.policy_path.or_else(|| self.policy_path.clone()),
+            work: env.work.or_else(|| self.work.clone()),
+            launchd: env.launchd.or_else(|| self.launchd.clone()),
+            doctor: env.doctor.or_else(|| self.doctor.clone()),
+            calibration: env.calibration.or_else(|| self.calibration.clone()),
             has_recovery_hint: env.has_recovery_hint,
             recovery_hint: env.recovery_hint,
-            idle_candidates: env.inventory.map(|i| i.candidates).unwrap_or_default(),
-            idle_error: env.idle_error,
-            telemetry_events: env.events,
-            relief_actions: env.actions,
+            idle_candidates: if requested_idle {
+                env.inventory.map(|i| i.candidates).unwrap_or_default()
+            } else {
+                self.idle_candidates.clone()
+            },
+            idle_error: if requested_idle {
+                env.idle_error
+            } else {
+                self.idle_error.clone()
+            },
+            telemetry_events: if requested_telemetry {
+                env.events
+            } else {
+                self.telemetry_events.clone()
+            },
+            relief_actions: if requested_telemetry {
+                env.actions
+            } else {
+                self.relief_actions.clone()
+            },
             binary_path,
             refreshed_at: chrono_now(),
             live_sample: live,

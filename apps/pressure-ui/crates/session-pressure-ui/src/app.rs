@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -13,7 +13,8 @@ use gpui_component::{
 use pressure_core::{
     AlertItem, CommandKind, PressureBoard, PressureClient, PressureLevel, Section,
     WorkInspectReport, WorkLifecycleEvent, WorkMemoryHeadroom, WorkPlacementReport, WorkSelection,
-    bytes, duration_ms, filter_commands, mb, percent, rate_bps, short_id, swap_out_rate,
+    board_poll_interval, bytes, duration_ms, filter_commands, mb, percent, plan_board_request,
+    plan_work_aux_reads, rate_bps, short_id, swap_out_rate, work_focus_interval,
 };
 use smol::Timer;
 
@@ -44,6 +45,12 @@ pub struct PressureApp {
     last_error: Option<String>,
     status: Option<String>,
     busy: bool,
+    work_focus_busy: bool,
+    window_active: bool,
+    last_full_status_at: Option<Instant>,
+    last_headroom_at: Option<Instant>,
+    last_placement_at: Option<Instant>,
+    _activation_sub: Subscription,
     work_selection: Option<WorkSelection>,
     inspect: Option<WorkInspectReport>,
     events: Vec<WorkLifecycleEvent>,
@@ -58,6 +65,22 @@ pub struct PressureApp {
 impl PressureApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let client = PressureClient::resolve().ok();
+        let window_active = window.is_window_active();
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if this.window_active == active {
+                return;
+            }
+            this.window_active = active;
+            if active {
+                if !this.busy {
+                    this.kick_refresh_with_options(false, false, cx);
+                }
+                if this.section == Section::Work {
+                    this.kick_work_focus(cx);
+                }
+            }
+        });
         let mut app = Self {
             client,
             board: PressureBoard::default(),
@@ -69,6 +92,12 @@ impl PressureApp {
             last_error: None,
             status: None,
             busy: false,
+            work_focus_busy: false,
+            window_active,
+            last_full_status_at: None,
+            last_headroom_at: None,
+            last_placement_at: None,
+            _activation_sub: activation_sub,
             work_selection: None,
             inspect: None,
             events: Vec::new(),
@@ -79,21 +108,51 @@ impl PressureApp {
             filter: String::new(),
             focus: cx.focus_handle(),
         };
-        app.kick_refresh(false, cx);
+        app.kick_refresh_with_options(false, true, cx);
         window.focus(&app.focus, cx);
+
+        // Adaptive board polling loop: mirrors the Swift client's pressure
+        // ladder while active and backs off to 60s compact reads when inactive.
         cx.spawn(async move |this, cx| {
-            let mut ticks = 0u32;
             loop {
-                Timer::after(Duration::from_millis(2500)).await;
-                ticks = ticks.wrapping_add(1);
+                let wait = this
+                    .read_with(cx, |this, _| {
+                        board_poll_interval(this.board.level(), this.window_active)
+                    })
+                    .unwrap_or(Duration::from_secs(30));
+                Timer::after(wait).await;
                 let result = this.update(cx, |this, cx| {
-                    if this.section == Section::Work {
+                    if !this.busy {
+                        this.kick_refresh_with_options(false, false, cx);
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Work Queue focus loop: only spawns work CLI reads while Section::Work
+        // is selected and the window is active, with an in-flight guard.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this
+                    .read_with(cx, |this, _| {
+                        let (q, leases) = this
+                            .board
+                            .work
+                            .as_ref()
+                            .map(|w| (w.queue_depth as usize, w.leases.len()))
+                            .unwrap_or((0, 0));
+                        work_focus_interval(q, leases, this.window_active && this.section == Section::Work)
+                    })
+                    .unwrap_or(Duration::from_secs(45));
+                Timer::after(wait).await;
+                let result = this.update(cx, |this, cx| {
+                    if this.window_active && this.section == Section::Work && !this.work_focus_busy {
                         this.kick_work_focus(cx);
                     }
-                    if ticks % 4 == 0 && !this.busy {
-                        this.kick_refresh(false, cx);
-                    }
-                    cx.notify();
                 });
                 if result.is_err() {
                     break;
@@ -105,53 +164,60 @@ impl PressureApp {
     }
 
     fn kick_refresh(&mut self, live: bool, cx: &mut Context<Self>) {
+        self.kick_refresh_with_options(live, true, cx);
+    }
+
+    fn kick_refresh_with_options(&mut self, live: bool, present_progress: bool, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             self.last_error = Some("session-pressure not found on PATH".into());
             cx.notify();
             return;
         };
+        if self.busy {
+            return;
+        }
         self.busy = true;
-        self.status = Some(if live { "Live sample…" } else { "Refreshing…" }.into());
-        cx.notify();
+        if present_progress {
+            self.status = Some(if live { "Live sample…" } else { "Refreshing…" }.into());
+            cx.notify();
+        }
+        let now = Instant::now();
+        let full_age = self.last_full_status_at.map(|at| now.saturating_duration_since(at));
+        let plan = plan_board_request(
+            self.section,
+            self.window_active || present_progress,
+            &self.board,
+            full_age,
+        );
+        let full_status = plan.full_status || live;
+        let includes = plan.includes;
+        let includes_for_merge = includes.clone();
         cx.spawn(async move |this, cx| {
-            let board_client = client.clone();
-            let headroom_client = client.clone();
-            let placement_client = client.clone();
             let result = cx
-                .background_spawn(async move {
-                    board_client.board(live, true, &["doctor", "calibration", "policy", "monitor", "idle", "telemetry"])
-                })
-                .await;
-            let headroom = cx
-                .background_spawn(async move { headroom_client.work_headroom() })
-                .await;
-            let placement = cx
-                .background_spawn(async move { placement_client.work_placement("6h") })
+                .background_spawn(async move { client.board(live, full_status, &includes) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                match headroom {
-                    Ok(env) => {
-                        this.work_headroom = env.headroom;
-                        this.work_headroom_error = None;
-                    }
-                    Err(e) => {
-                        this.work_headroom_error = Some(e.to_string());
-                    }
-                }
-                if let Ok(env) = placement {
-                    this.work_placement = env.placement;
-                }
                 match result {
                     Ok(env) => {
-                        this.board = PressureBoard::from_envelope(
+                        let binary_path = this
+                            .client
+                            .as_ref()
+                            .map(|c| c.binary_path.display().to_string())
+                            .unwrap_or_default();
+                        this.board = this.board.merge_envelope(
                             env,
-                            this.client.as_ref().map(|c| c.binary_path.display().to_string()).unwrap_or_default(),
+                            binary_path,
                             live,
+                            full_status,
+                            &includes_for_merge,
                         );
+                        if full_status {
+                            this.last_full_status_at = Some(Instant::now());
+                        }
                         this.last_error = None;
                         this.status = Some("Live".into());
-                        if this.work_selection.is_none() {
+                        if this.section == Section::Work && this.work_selection.is_none() {
                             if let Some(lease) = this.board.work.as_ref().and_then(|w| w.leases.first()).cloned() {
                                 this.select_work(
                                     WorkSelection::Lease {
@@ -179,50 +245,80 @@ impl PressureApp {
 
     fn kick_work_focus(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
+        if self.work_focus_busy || !self.window_active || self.section != Section::Work {
+            return;
+        }
+        self.work_focus_busy = true;
+        let now = Instant::now();
+        let aux = plan_work_aux_reads(
+            self.section,
+            self.window_active,
+            self.board.work.as_ref().map(|w| w.is_resource_admission()),
+            self.work_headroom.is_some(),
+            self.last_headroom_at.map(|at| now.saturating_duration_since(at)),
+            self.work_placement
+                .as_ref()
+                .and_then(|p| p.active_stall.as_ref())
+                .is_some(),
+            self.last_placement_at.map(|at| now.saturating_duration_since(at)),
+        );
         let selected = self.work_selection.as_ref().map(|s| s.operation_id().to_string());
         cx.spawn(async move |this, cx| {
-            let status = cx
-                .background_spawn({
-                    let client = client.clone();
-                    async move { client.work_status() }
-                })
-                .await;
-            let headroom = cx
-                .background_spawn({
-                    let client = client.clone();
-                    async move { client.work_headroom() }
-                })
-                .await;
-            let placement = cx
-                .background_spawn({
-                    let client = client.clone();
-                    async move { client.work_placement("6h") }
-                })
-                .await;
-            let inspect = if let Some(id) = selected.clone() {
+            let status_task = cx.background_spawn({
+                let client = client.clone();
+                async move { client.work_status() }
+            });
+            let headroom_task = aux.fetch_headroom.then(|| {
+                let client = client.clone();
+                cx.background_spawn(async move { client.work_headroom() })
+            });
+            let placement_task = aux.fetch_placement.then(|| {
+                let client = client.clone();
+                cx.background_spawn(async move { client.work_placement("6h") })
+            });
+            let inspect_task = selected.map(|id| {
+                let client = client.clone();
                 cx.background_spawn(async move { client.work_inspect(&id) })
-                    .await
-                    .ok()
-            } else {
-                None
+            });
+
+            let status = status_task.await;
+            let headroom = match headroom_task {
+                Some(task) => Some(task.await),
+                None => None,
             };
+            let placement = match placement_task {
+                Some(task) => Some(task.await),
+                None => None,
+            };
+            let inspect = match inspect_task {
+                Some(task) => task.await.ok(),
+                None => None,
+            };
+            let applied_at = Instant::now();
             let _ = this.update(cx, |this, cx| {
+                this.work_focus_busy = false;
                 if let Ok(env) = status {
                     if let Some(work) = env.work {
                         this.board.work = Some(work);
                     }
                 }
-                match headroom {
-                    Ok(env) => {
-                        this.work_headroom = env.headroom;
-                        this.work_headroom_error = None;
-                    }
-                    Err(e) => {
-                        this.work_headroom_error = Some(e.to_string());
+                if let Some(headroom) = headroom {
+                    this.last_headroom_at = Some(applied_at);
+                    match headroom {
+                        Ok(env) => {
+                            this.work_headroom = env.headroom;
+                            this.work_headroom_error = None;
+                        }
+                        Err(e) => {
+                            this.work_headroom_error = Some(e.to_string());
+                        }
                     }
                 }
-                if let Ok(env) = placement {
-                    this.work_placement = env.placement;
+                if let Some(placement) = placement {
+                    this.last_placement_at = Some(applied_at);
+                    if let Ok(env) = placement {
+                        this.work_placement = env.placement;
+                    }
                 }
                 if let Some(env) = inspect {
                     if let Some(report) = env.inspect {
@@ -241,8 +337,10 @@ impl PressureApp {
         if section == Section::Work {
             self.kick_work_focus(cx);
         }
-        if section == Section::DiskWrites || section == Section::Storage {
-            self.kick_refresh(true, cx);
+        if section == Section::DiskWrites {
+            self.kick_refresh_with_options(true, false, cx);
+        } else {
+            self.kick_refresh_with_options(false, false, cx);
         }
         cx.notify();
     }

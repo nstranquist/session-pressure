@@ -57,6 +57,26 @@ fn compact_board_uses_latest_monitor_when_snapshot_omitted() {
     assert_eq!(board.snapshot.free_percent, 49);
     assert_eq!(board.snapshot.top_agent_trees.len(), 1);
     assert_eq!(board.work.as_ref().unwrap().capacity, 8);
+
+    // Compact summary merge preserves full-hydration inventories while updating live metrics.
+    let compact_raw = r#"{
+      "ok": true,
+      "action": "board",
+      "latest_monitor_summary": {
+        "level": "normal",
+        "free_percent": 58,
+        "host_cpu_percent": 11.0,
+        "agent_tree_count": 1
+      },
+      "work": {"capacity": 8, "used": 0, "available": 8, "leases": [], "waiters": [], "queue_depth": 0}
+    }"#;
+    let compact_env: BoardEnvelope = serde_json::from_str(compact_raw).expect("compact summary");
+    let merged = board.merge_envelope(compact_env, "session-pressure".into(), false, false, &[]);
+    assert_eq!(merged.snapshot.free_percent, 58);
+    assert_eq!(merged.snapshot.level, PressureLevel::Normal);
+    assert_eq!(merged.snapshot.physical_memory_mb, 16384.0);
+    assert_eq!(merged.snapshot.top_agent_trees.len(), 1);
+    assert_eq!(merged.work.as_ref().unwrap().used, 0);
 }
 
 #[test]
