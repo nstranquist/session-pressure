@@ -6543,6 +6543,13 @@
             }
           },
           {
+            "name": "io_deferrals",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
             "name": "swap_thrash_admissions",
             "required": true,
             "schema": {

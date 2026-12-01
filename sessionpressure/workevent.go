@@ -385,7 +385,7 @@ func (event WorkEvent) Validate() error {
 		}
 	}
 	switch event.PressureDimension {
-	case "", "cpu", "memory", "storage", "swap", "thermal", "unknown":
+	case "", "cpu", "io", "memory", "storage", "swap", "thermal", "unknown":
 	default:
 		return fmt.Errorf("unknown work pressure_dimension %q", event.PressureDimension)
 	}
@@ -1289,7 +1289,10 @@ type WorkReviewSignals struct {
 	SwapThrashDeferrals        int `json:"swap_thrash_deferrals"`
 	// SwapDeferrals counts operations whose first pressure deferral was the
 	// swap-thrash derate. They used to be miscounted as memory deferrals.
-	SwapDeferrals              int `json:"swap_deferrals"`
+	SwapDeferrals int `json:"swap_deferrals"`
+	// IODeferrals counts operations whose first pressure deferral was an
+	// fsync stall (resource dimension io).
+	IODeferrals                int `json:"io_deferrals"`
 	SwapThrashExternalBypasses int `json:"swap_thrash_external_bypasses"`
 	// ResourceDeferrals counts operations that live resource-headroom
 	// admission held at least once (work_resource_headroom.go).
@@ -1663,6 +1666,9 @@ func SummarizeWorkEvents(events []WorkEvent, since, generatedAt time.Time) WorkS
 				state.pressureSignal = true
 			} else if event.PressureDimension == "swap" {
 				signals.SwapDeferrals++
+				state.pressureSignal = true
+			} else if event.PressureDimension == "io" {
+				signals.IODeferrals++
 				state.pressureSignal = true
 			} else if event.PressureDimension != "" {
 				signals.MemoryDeferrals++

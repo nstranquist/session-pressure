@@ -14,7 +14,9 @@
   names the stall and its effect, and telemetry records `fsync_stall`
   transitions and an hourly latency summary. Under resource admission (rule
   `mac-resource-headroom-v4`) a stall queues new work, or sends portable
-  work remote, while other leases run; a lone start runs. In replays, about
+  work remote, while other leases run; a lone start runs. Work events
+  carry the `io` pressure dimension for these holds, and `work stats`
+  counts them as `io_deferrals`. In replays, about
   28 concurrent test processes that each create, sync and delete fresh
   SQLite files stalled the file system's commits for 1 to 8 s, so every
   fsync on the volume waited, also from processes at background disk I/O

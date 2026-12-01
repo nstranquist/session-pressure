@@ -124,6 +124,7 @@ func TestResourceDecisionLadder(t *testing.T) {
 			if throttle := decision.Throttle(); throttle.Active() != (decision.Step == ResourceStepThrottle) {
 				t.Fatalf("throttle %+v does not match step %s", throttle, decision.Step)
 			}
+			heldDecisionFitsWorkEvent(t, decision)
 		})
 	}
 }

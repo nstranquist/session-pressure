@@ -328,3 +328,22 @@ func TestAdmissionHostProbeCarriesOnlyAFreshFsyncVerdict(t *testing.T) {
 		t.Fatalf("stale verdict must fail open: %+v", stale)
 	}
 }
+
+func TestWorkStatsCountFsyncStallHoldsAsIODeferrals(t *testing.T) {
+	base := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	event := func(kind WorkEventType, offset time.Duration, dimension string) WorkEvent {
+		value := WorkEvent{SchemaVersion: WorkEventSchemaVersion, OperationID: "op-" + dimension, Event: kind, Class: WorkClassTest, Weight: 4, Timestamp: base.Add(offset), PressureDimension: dimension}
+		if kind != WorkEventQueued {
+			value.LeaseID = "lease-" + dimension
+		}
+		return value
+	}
+	events := []WorkEvent{
+		event(WorkEventQueued, 0, "io"), event(WorkEventAcquired, 90*time.Second, "io"), event(WorkEventCompleted, 2*time.Minute, "io"),
+		event(WorkEventQueued, 0, "memory"), event(WorkEventCompleted, time.Minute, "memory"),
+	}
+	stats := SummarizeWorkEvents(events, base.Add(-time.Hour), base.Add(time.Hour))
+	if stats.ReviewSignals.IODeferrals != 1 || stats.ReviewSignals.MemoryDeferrals != 1 {
+		t.Fatalf("io=%d memory=%d; an fsync stall hold must not count as memory", stats.ReviewSignals.IODeferrals, stats.ReviewSignals.MemoryDeferrals)
+	}
+}

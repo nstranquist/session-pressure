@@ -121,6 +121,7 @@ func TestLiveResourceGateHoldsOnlyQueueAndRelieve(t *testing.T) {
 		{ShadowResourceDecision{Step: ResourceStepQueue, Dimension: ResourceDimensionMemory, Reason: resourceReasonNoRoom}, true, true, "memory"},
 		{ShadowResourceDecision{Step: ResourceStepQueue, Dimension: ResourceDimensionLevel, Reason: resourceReasonCritical}, true, true, "memory"},
 		{ShadowResourceDecision{Step: ResourceStepQueue, Dimension: ResourceDimensionSwap, Reason: resourceReasonThrash}, true, true, "swap"},
+		{ShadowResourceDecision{Step: ResourceStepQueue, Dimension: ResourceDimensionIO, Reason: resourceReasonFsyncStall}, true, true, "io"},
 		{ShadowResourceDecision{Step: ResourceStepRelieve, Dimension: ResourceDimensionMemory, Reason: resourceReasonReclaim}, true, true, "memory"},
 		{ShadowResourceDecision{Step: ResourceStepThrottle, Dimension: ResourceDimensionCPU, Reason: resourceReasonSaturated, ThrottleCores: 1}, true, false, ""},
 		{ShadowResourceDecision{Step: ResourceStepAdmit, Dimension: ResourceDimensionNone, Reason: resourceReasonFits}, true, false, ""},
@@ -224,6 +225,39 @@ func TestResourceAdmissionStandsDownTheOlderGuards(t *testing.T) {
 	}
 	if _, held := gate.swapThrashDecision(swapThrashAdmission(true), false); held {
 		t.Fatal("swap-thrash serialization still armed under resource admission")
+	}
+}
+
+// heldDecisionFitsWorkEvent checks that a decision the live gate holds
+// carries a dimension the queued and acquired work events accept. A rejected
+// acquired event failed the held lease after its wait in the 2026-12-01 live
+// fsync stall replay.
+func heldDecisionFitsWorkEvent(t *testing.T, decision ShadowResourceDecision) {
+	t.Helper()
+	gate := liveResourceGate(decision, true)
+	held, ok := gate.resourceAdmissionDecision(Admission{Allowed: true, Level: LevelNormal}, false)
+	if !ok {
+		return
+	}
+	for _, kind := range []WorkEventType{WorkEventQueued, WorkEventAcquired} {
+		event := validWorkEvent(resourceTestNow, kind)
+		event.EventID = workEventID(event.OperationID, event.Event, event.LeaseID)
+		event.PressureDimension, event.AdmissionDecision = held.Dimension, gate.decisionLabel()
+		if err := event.Validate(); err != nil {
+			t.Fatalf("%s held lease %s event: %v", decision.Label(), kind, err)
+		}
+	}
+}
+
+func TestEveryHeldResourceDimensionFitsTheWorkEvent(t *testing.T) {
+	for _, decision := range []ShadowResourceDecision{
+		{Step: ResourceStepQueue, Dimension: ResourceDimensionLevel, Reason: resourceReasonCritical},
+		{Step: ResourceStepQueue, Dimension: ResourceDimensionSwap, Reason: resourceReasonThrash},
+		{Step: ResourceStepQueue, Dimension: ResourceDimensionIO, Reason: resourceReasonFsyncStall},
+		{Step: ResourceStepQueue, Dimension: ResourceDimensionMemory, Reason: resourceReasonNoRoom},
+		{Step: ResourceStepRelieve, Dimension: ResourceDimensionMemory, Reason: resourceReasonReclaim},
+	} {
+		heldDecisionFitsWorkEvent(t, decision)
 	}
 }
 
