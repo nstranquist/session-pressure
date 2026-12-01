@@ -46,6 +46,18 @@ func TestResourceDecisionLadder(t *testing.T) {
 	warning.Level = LevelWarning
 	stale := roomy
 	stale.Timestamp = resourceTestNow.Add(-time.Hour)
+	fsyncStall := roomy
+	fsyncStall.FsyncProbeAvailable, fsyncStall.FsyncStallLatched, fsyncStall.FsyncP99MS, fsyncStall.FsyncMaxMS = true, true, 2400, 4100
+	fsyncCalm := roomy
+	fsyncCalm.FsyncProbeAvailable, fsyncCalm.FsyncP99MS, fsyncCalm.FsyncMaxMS = true, 9, 12
+	fsyncNoProbe := fsyncStall
+	fsyncNoProbe.FsyncProbeAvailable = false
+	fsyncStallLowMemory := lowMemory
+	fsyncStallLowMemory.FsyncProbeAvailable, fsyncStallLowMemory.FsyncStallLatched = true, true
+	fsyncStallRed := red
+	fsyncStallRed.FsyncProbeAvailable, fsyncStallRed.FsyncStallLatched = true, true
+	fsyncStallExternalThrash := externalThrash
+	fsyncStallExternalThrash.FsyncProbeAvailable, fsyncStallExternalThrash.FsyncStallLatched = true, true
 
 	job := ResourceRequest{PredictedPeakMB: 2000, PredictedCores: 4, RunningLeases: 1}
 	with := func(change func(*ResourceRequest)) ResourceRequest {
@@ -89,6 +101,16 @@ func TestResourceDecisionLadder(t *testing.T) {
 		{"high disk writes spare solo work", diskHigh, with(func(r *ResourceRequest) { r.RunningLeases = 0 }), "admit:none:fits", 0, false},
 		{"fair share halves the dominant session under warning", warning, with(func(r *ResourceRequest) { r.SessionShare, r.SessionLeases = 0.8, 3 }), "throttle:cpu:fair_share", 2, false},
 		{"fair share spares interactive work", warning, with(func(r *ResourceRequest) { r.SessionShare, r.SessionLeases, r.Interactive = 0.8, 3, true }), "admit:none:fits", 0, false},
+		{"fsync stall holds work while others run", fsyncStall, job, "queue:io:fsync_stall", 0, false},
+		{"fsync stall holds interactive work too", fsyncStall, with(func(r *ResourceRequest) { r.Interactive = true }), "queue:io:fsync_stall", 0, false},
+		{"fsync stall, portable goes remote", fsyncStall, with(func(r *ResourceRequest) { r.RemoteEligible = true }), "remote:io:portable", 0, false},
+		{"fsync stall, empty queue runs without background io", fsyncStall, with(func(r *ResourceRequest) { r.RunningLeases = 0 }), "admit:io:fsync_stall", 0, false},
+		{"fsync stall, empty queue still needs the memory fit", fsyncStallLowMemory, with(func(r *ResourceRequest) { r.RunningLeases = 0 }), "throttle:memory:keep_progress", 1, false},
+		{"fsync stall keeps the red lane", fsyncStallRed, with(func(r *ResourceRequest) { r.Interactive, r.Weight, r.FastLaneMaxWeight = true, 2, 2 }), "admit:level:red_lane", 0, false},
+		{"fsync stall outranks external thrash while others run", fsyncStallExternalThrash, job, "queue:io:fsync_stall", 0, false},
+		{"fsync stall, empty queue under external thrash keeps the thrash rule", fsyncStallExternalThrash, with(func(r *ResourceRequest) { r.RunningLeases = 0 }), "throttle:swap:external_thrash", 4, true},
+		{"calm fsync admits", fsyncCalm, job, "admit:none:fits", 0, false},
+		{"a latch without a probe window fails open", fsyncNoProbe, job, "admit:none:fits", 0, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -302,7 +324,7 @@ func TestSessionCostShareUsesLeasesNotTrees(t *testing.T) {
 }
 
 func TestShadowResourceDecisionVocabularyIsClosed(t *testing.T) {
-	for _, label := range []string{"", "admit:none:fits", "throttle:cpu:partial_headroom", "throttle:cpu:cpu_saturated", "queue:swap:swap_thrash", "queue:level:red"} {
+	for _, label := range []string{"", "admit:none:fits", "throttle:cpu:partial_headroom", "throttle:cpu:cpu_saturated", "queue:swap:swap_thrash", "queue:level:red", "queue:io:fsync_stall", "admit:io:fsync_stall"} {
 		if !validShadowResourceDecision(label) {
 			t.Errorf("%q should be valid", label)
 		}
@@ -316,6 +338,31 @@ func TestShadowResourceDecisionVocabularyIsClosed(t *testing.T) {
 		if strings.Contains(step, "kill") || strings.Contains(step, "stop") || strings.Contains(step, "cancel") {
 			t.Errorf("ladder step %q would end a run", step)
 		}
+	}
+}
+
+func TestFsyncStallDecisionNamesTheProbe(t *testing.T) {
+	snapshot := resourceHostFixture(49152, 14, 60, 20)
+	snapshot.FsyncProbeAvailable, snapshot.FsyncStallLatched, snapshot.FsyncP99MS, snapshot.FsyncMaxMS = true, true, 2400, 4100
+	headroom := resourceHeadroomFixture(snapshot)
+	if headroom.Fsync != (FsyncHeadroom{Available: true, P99MS: 2400, MaxMS: 4100, StallLatched: true}) {
+		t.Fatalf("fsync headroom = %+v", headroom.Fsync)
+	}
+	decision := decideResourceAdmission(headroom, ResourceRequest{PredictedPeakMB: 2000, PredictedCores: 4, RunningLeases: 1})
+	if decision.FsyncP99MS != 2400 || !strings.Contains(decision.Detail(), "fsync stall, probe p99 2400 ms") {
+		t.Fatalf("decision = %+v detail %q", decision, decision.Detail())
+	}
+	lone := decideResourceAdmission(headroom, ResourceRequest{PredictedPeakMB: 2000, PredictedCores: 4})
+	if lone.Label() != "admit:io:fsync_stall" || lone.BackgroundIO || lone.ThrottleCores != 0 || !strings.Contains(lone.Detail(), "fsync stall, probe p99 2400 ms") {
+		t.Fatalf("lone start under a stall = %+v detail %q, want a plain admit that names the stall", lone, lone.Detail())
+	}
+	snapshot.FsyncStallLatched = false
+	calm := decideResourceAdmission(resourceHeadroomFixture(snapshot), ResourceRequest{PredictedPeakMB: 2000, PredictedCores: 4, RunningLeases: 1})
+	if calm.FsyncP99MS != 0 || strings.Contains(calm.Detail(), "fsync") {
+		t.Fatalf("calm decision carries the stall: %+v", calm)
+	}
+	if resourceHeadroomFixture(resourceHostFixture(49152, 14, 60, 20)).Fsync != (FsyncHeadroom{}) {
+		t.Fatal("a sample without a probe window must leave the fsync view empty")
 	}
 }
 

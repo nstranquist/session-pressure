@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Fsync stalls: the resident measures fsync latency, and resource
+  admission holds new work during a stall.** A probe on its own goroutine
+  rewrites 4 KiB of a private file in the data directory and calls fsync(2)
+  every 2 s, the call SQLite makes, and keeps the last 60 s. A stall
+  latches when two syncs in the window are slow and the slowest reaches
+  `thresholds.fsync_stall_ms` (default 500); it releases when a full window
+  stays under `thresholds.fsync_release_ms` (default 250). A slow sync wakes
+  the resident at once, and it samples at least every 15 s while latched.
+  `latest.json` and state transitions carry the `fsync_*` fields, `doctor`
+  names the stall and its effect, and telemetry records `fsync_stall`
+  transitions and an hourly latency summary. Under resource admission (rule
+  `mac-resource-headroom-v4`) a stall queues new work, or sends portable
+  work remote, while other leases run; a lone start runs. In replays, about
+  28 concurrent test processes that each create, sync and delete fresh
+  SQLite files stalled the file system's commits for 1 to 8 s, so every
+  fsync on the volume waited, also from processes at background disk I/O
+  priority; 14 such processes ran 10 minutes without a stall. The rule
+  therefore limits how many processes run, not their I/O priority. The
+  probe writes about 190 MB a day.
 - **Remote Go route: `GOFLAGS` from the go env file is read like Go.**
   `remoteProfileReason`, eligibility checks and the build-output probe now
   read `GOFLAGS` from the go env file (`go env -w`, `GOENV`, or `go/env`

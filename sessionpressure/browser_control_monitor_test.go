@@ -105,7 +105,7 @@ func TestResidentSleepWakesForNewRecoveryDemand(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan bool, 1)
-			go func() { done <- waitForResidentSample(ctx, dir, policy, 120*time.Second) }()
+			go func() { done <- waitForResidentSample(ctx, dir, policy, 120*time.Second, nil) }()
 			if mode == "auto" {
 				if _, err := BrowserControlStatus(ctx, dir, "auto"); err != nil {
 					t.Fatal(err)
@@ -126,7 +126,7 @@ func TestResidentSleepWakesForNewRecoveryDemand(t *testing.T) {
 func TestResidentSleepCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if waitForResidentSample(ctx, t.TempDir(), DefaultPolicy(16*1024), 120*time.Second) {
+	if waitForResidentSample(ctx, t.TempDir(), DefaultPolicy(16*1024), 120*time.Second, nil) {
 		t.Fatal("canceled wait requested another sample")
 	}
 }

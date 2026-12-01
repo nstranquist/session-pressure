@@ -1,4 +1,4 @@
-// Package telemetry owns the standalone product's privacy-safe command stream.
+// Package telemetry owns the standalone product's privacy-safe command and resident event stream.
 // Factory-wrapped invocations are recorded by the factory, never a second time here.
 package telemetry
 
@@ -182,7 +182,7 @@ func RecordCommand(action string, started time.Time, exit int) error {
 // from a completed detector report, never from its exit code alone. A failure
 // to read or emit that report remains a command failure.
 func RecordCommandResult(action string, started time.Time, exit int, gateNotSatisfied bool) error {
-	if Disabled() || os.Getenv("NDEV_PRESSURE_WRAPPER") == "1" || (strings.HasSuffix(os.Args[0], ".test") && os.Getenv("SESSION_PRESSURE_TELEMETRY_DIR") == "") {
+	if productTelemetryOff() || os.Getenv("NDEV_PRESSURE_WRAPPER") == "1" {
 		return nil
 	}
 	var id [16]byte
@@ -204,6 +204,48 @@ func RecordCommandResult(action string, started time.Time, exit int, gateNotSati
 	if len(ValidateEventPrivacy(e)) > 0 {
 		return fmt.Errorf("command event failed privacy validation")
 	}
+	return appendProductEvent(e)
+}
+
+// productTelemetryOff is true when NDEV_TELEMETRY turns telemetry off, and in
+// a test binary that has not pointed SESSION_PRESSURE_TELEMETRY_DIR at a
+// private directory, so tests never write the live source.
+func productTelemetryOff() bool {
+	return Disabled() || (strings.HasSuffix(os.Args[0], ".test") && os.Getenv("SESSION_PRESSURE_TELEMETRY_DIR") == "")
+}
+
+// Resident product events. Each carries numbers and closed-vocabulary labels
+// only; ValidateEventPrivacy still checks every value before the append.
+const (
+	// FsyncStallEvent is one fsync stall latch transition (entered, released).
+	FsyncStallEvent = "session.pressure.fsync_stall"
+	// FsyncLatencyEvent is the hourly summary of the resident's fsync probe.
+	FsyncLatencyEvent = "session.pressure.fsync_latency"
+)
+
+var residentEvents = map[string]bool{FsyncStallEvent: true, FsyncLatencyEvent: true}
+
+// RecordResidentEvent appends one resident product event. at is when the
+// observation was made; attrs must hold numbers, booleans and
+// closed-vocabulary labels only.
+func RecordResidentEvent(event string, at time.Time, attrs map[string]any) error {
+	if productTelemetryOff() {
+		return nil
+	}
+	if !residentEvents[event] {
+		return fmt.Errorf("unknown resident event %q", event)
+	}
+	ok := true
+	e := Event{SchemaVersion: 1, Event: event, TS: at.UTC().Format(time.RFC3339Nano), Source: ProductSourceID, Surface: "session-pressure-helper", OK: &ok, Privacy: "local", Attrs: attrs}
+	if len(ValidateEventPrivacy(e)) > 0 {
+		return fmt.Errorf("resident event failed privacy validation")
+	}
+	return appendProductEvent(e)
+}
+
+// appendProductEvent appends one validated event to a PID shard of the
+// product source, with the shard's attempt journal around the write.
+func appendProductEvent(e Event) error {
 	now := time.Now().UTC()
 	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, now))
 	info, err := os.Lstat(dir)

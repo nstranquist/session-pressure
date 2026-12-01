@@ -1097,6 +1097,23 @@ func (sampler *Sampler) SampleHost(ctx context.Context, policy Policy, latest *S
 			snapshot.SwapCalmStartUsedMB = latest.SwapCalmStartUsedMB
 		}
 	}
+	// The fsync window and stall verdict come only from the resident probe.
+	// The resident samples at least every 15 s while latched, so a fresh
+	// latched verdict is never older than this window allows.
+	if latest != nil && latest.FsyncProbeAvailable {
+		age := started.Sub(latest.Timestamp)
+		if age >= -5*time.Second && age <= time.Duration(policy.SampleIntervalSeconds*2+15)*time.Second {
+			snapshot.FsyncProbeAvailable = true
+			snapshot.FsyncSamples = latest.FsyncSamples
+			snapshot.FsyncP50MS = latest.FsyncP50MS
+			snapshot.FsyncP99MS = latest.FsyncP99MS
+			snapshot.FsyncMaxMS = latest.FsyncMaxMS
+			snapshot.FsyncSlowSamples = latest.FsyncSlowSamples
+			snapshot.FsyncWindowSeconds = latest.FsyncWindowSeconds
+			snapshot.FsyncStallLatched = latest.FsyncStallLatched
+			snapshot.FsyncStallSince = latest.FsyncStallSince
+		}
+	}
 	if latest != nil && latest.ProcessInventoryAvailable {
 		capturedAt := latest.ProcessInventoryCapturedAt
 		if capturedAt.IsZero() {

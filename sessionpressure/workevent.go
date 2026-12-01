@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -270,7 +271,7 @@ func (event WorkEvent) Validate() error {
 	if !validShadowResourceDecision(event.ShadowResourceDecision) {
 		return fmt.Errorf("work event shadow_resource_decision %q is not in the closed vocabulary", event.ShadowResourceDecision)
 	}
-	if event.ShadowResourceRule != "" && event.ShadowResourceRule != ResourceHeadroomRuleVersion && event.ShadowResourceRule != resourceHeadroomRuleVersionV1 && event.ShadowResourceRule != resourceHeadroomRuleVersionV2 {
+	if event.ShadowResourceRule != "" && !slices.Contains(resourceRuleVersions, event.ShadowResourceRule) {
 		return fmt.Errorf("work event shadow_resource_rule %q is not a known rule version", event.ShadowResourceRule)
 	}
 	if event.ShadowThrottleCores < 0 || event.ThrottleCores < 0 {

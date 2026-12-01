@@ -253,6 +253,15 @@ func TestLiveResourceDecisionFitsTheWorkEvent(t *testing.T) {
 	if err := old.Validate(); err != nil {
 		t.Fatalf("v2 row rejected: %v", err)
 	}
+	// Rows from the v3 install (2026-11-17 to 2026-12-01) stay readable too.
+	old.ShadowResourceRule = resourceHeadroomRuleVersionV3
+	if err := old.Validate(); err != nil {
+		t.Fatalf("v3 row rejected: %v", err)
+	}
+	old.ShadowResourceRule = "mac-resource-headroom-v9"
+	if err := old.Validate(); err == nil {
+		t.Fatal("unknown rule version accepted")
+	}
 }
 
 func TestExportedResourceLadderMatchesTheInternalOne(t *testing.T) {

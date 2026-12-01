@@ -25,6 +25,7 @@ type TelemetryEvent struct {
 	Error         string                    `json:"error,omitempty"`
 	DiskWrite     *DiskWriteTransition      `json:"disk_write,omitempty"`
 	SwapThrash    *SwapThrashTransition     `json:"swap_thrash,omitempty"`
+	FsyncStall    *FsyncStallTransition     `json:"fsync_stall,omitempty"`
 }
 
 // TelemetrySnapshotSummary is the compact steady-state heartbeat projection.
@@ -49,6 +50,10 @@ type TelemetrySnapshotSummary struct {
 	SwapThrashCause    string    `json:"swap_thrash_cause,omitempty"`
 	SwapCalmSeconds    float64   `json:"swap_calm_seconds,omitempty"`
 	SwapLagReleased    bool      `json:"swap_lag_released,omitempty"`
+	// Fsync latency over the probe's last minute and the stall latch.
+	FsyncP99MS        float64 `json:"fsync_p99_ms,omitempty"`
+	FsyncMaxMS        float64 `json:"fsync_max_ms,omitempty"`
+	FsyncStallLatched bool    `json:"fsync_stall_latched,omitempty"`
 	// MemoryFamilies is the compact top-3 family projection
 	// "family=rss/reclaimable" in MB, for example "lsp=6100/6100,agent_host=3012/0".
 	MemoryFamilies string  `json:"memory_families,omitempty"`
@@ -106,6 +111,7 @@ func compactTelemetrySummary(snapshot Snapshot) TelemetrySnapshotSummary {
 		SwapInMBPerSecond: snapshot.SwapInMBPerSecond, SwapOutMBPerSecond: snapshot.SwapOutMBPerSecond,
 		SwapThrashLatched: snapshot.SwapThrashLatched, SwapThrashCause: snapshot.SwapThrashCause,
 		SwapCalmSeconds: math.Round(snapshot.SwapCalmSeconds), SwapLagReleased: snapshot.SwapLagReleased,
+		FsyncP99MS: snapshot.FsyncP99MS, FsyncMaxMS: snapshot.FsyncMaxMS, FsyncStallLatched: snapshot.FsyncStallLatched,
 		MemoryFamilies: compactMemoryFamilies(snapshot.MemoryFamilies, 3),
 		HostCPUPercent: snapshot.HostCPUPercent, AgentTreeCount: snapshot.AgentTreeCount, AgentRSSSumMB: snapshot.AgentRSSSumMB,
 		MemoryMomentum: snapshot.MemoryMomentum, FreePercentSlopePerMinute: snapshot.FreePercentSlopePerMinute,

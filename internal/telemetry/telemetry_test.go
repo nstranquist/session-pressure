@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -405,5 +406,57 @@ func TestConcurrentWriterLatencyUnderContention(t *testing.T) {
 	}
 	if h.LatencyP95US >= 100_000 {
 		t.Fatalf("concurrent writer p95=%dus exceeded 100ms ceiling (max=%dus)", h.LatencyP95US, h.LatencyMaxUS)
+	}
+}
+
+func TestResidentEventsShareTheWriterAndStayPrivate(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	t.Setenv("NDEV_TELEMETRY", "1")
+	t.Setenv("NDEV_PRESSURE_WRAPPER", "1") // a wrapper skips command rows, never resident rows
+	at := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	if err := RecordResidentEvent(FsyncStallEvent, at, map[string]any{"state": "entered", "fsync_p99_ms": 2400.5, "fsync_slow_samples": 4, "resumed": false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordResidentEvent(FsyncLatencyEvent, at, map[string]any{"samples": 1800, "p99_ms": 9.7, "max_ms": 82.8}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordResidentEvent("session.pressure.made_up", at, map[string]any{}); err == nil {
+		t.Fatal("unknown resident event accepted")
+	}
+	if err := RecordResidentEvent(FsyncStallEvent, at, map[string]any{"state": "/Users/person/private"}); err == nil {
+		t.Fatal("a path in a resident event passed privacy validation")
+	}
+	h := ReadProductWriterHealthSince(time.Now().Add(-time.Hour))
+	if !h.Known || h.Attempted != 2 || h.Written != 2 || h.Failed != 0 {
+		t.Fatalf("health %+v", h)
+	}
+	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), "events-*.jsonl"))
+	events := map[string]Event{}
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var e Event
+			if err := json.Unmarshal([]byte(line), &e); err != nil {
+				t.Fatal(err)
+			}
+			events[e.Event] = e
+		}
+	}
+	stall, latency := events[FsyncStallEvent], events[FsyncLatencyEvent]
+	if len(events) != 2 || stall.TS != "2026-12-01T03:00:00Z" || stall.Source != ProductSourceID || stall.Attrs["state"] != "entered" || stall.Attrs["fsync_p99_ms"] != 2400.5 {
+		t.Fatalf("events = %+v", events)
+	}
+	if latency.Attrs["samples"] != float64(1800) || latency.Privacy != "local" || latency.OK == nil || !*latency.OK {
+		t.Fatalf("latency event = %+v", latency)
+	}
+	t.Setenv("NDEV_TELEMETRY", "off")
+	if err := RecordResidentEvent(FsyncStallEvent, at, map[string]any{"state": "released"}); err != nil {
+		t.Fatal(err)
+	}
+	if h := ReadProductWriterHealthSince(time.Now().Add(-time.Hour)); h.Attempted != 2 {
+		t.Fatalf("disabled telemetry still wrote: %+v", h)
 	}
 }

@@ -188,6 +188,7 @@ func BuildPressureDoctor(in PressureDoctorInput) PressureDoctor {
 		doc.Fixes = append(doc.Fixes, "fix ~/.nicos-dev/session-pressure/agent-identity.json or remove it; session-pressure identity show")
 	}
 	doc.Warnings = append(doc.Warnings, swapThrashDoctorWarnings(in)...)
+	doc.Warnings = append(doc.Warnings, fsyncStallDoctorWarnings(in)...)
 	doc.Warnings = append(doc.Warnings, memoryFamilyDoctorWarnings(in)...)
 	doc.SwapDerate = in.SwapDerate
 	for _, surface := range in.Coverage.Surfaces {
@@ -369,6 +370,25 @@ func swapThrashDoctorWarnings(in PressureDoctorInput) []string {
 		warnings = append(warnings, "swap derate over budget (24h): "+in.SwapDerate.Advice)
 	}
 	return warnings
+}
+
+// fsyncStallDoctorWarnings explains a live fsync stall: every SQLite store on
+// the state volume waits that long to commit, and stores with short busy
+// budgets fail.
+func fsyncStallDoctorWarnings(in PressureDoctorInput) []string {
+	if !in.HasLatest || !in.Latest.FsyncStallLatched {
+		return nil
+	}
+	since := ""
+	if !in.Latest.FsyncStallSince.IsZero() {
+		since = fmt.Sprintf(" for %s", in.Now.Sub(in.Latest.FsyncStallSince).Round(time.Second))
+	}
+	effect := "report-only (admission is not resource)"
+	if in.Policy.Enabled && in.Policy.WorkLimits.ResourceAdmission() {
+		effect = "new work waits or goes remote while other leases run; a lone start runs (resource admission)"
+	}
+	return []string{fmt.Sprintf("fsync stall%s (p99 %.0f ms, max %.0f ms, %d of %d probe syncs over %.0f ms): %s",
+		since, in.Latest.FsyncP99MS, in.Latest.FsyncMaxMS, in.Latest.FsyncSlowSamples, in.Latest.FsyncSamples, in.Policy.Thresholds.FsyncStallMS, effect)}
 }
 
 // memoryFamilyDoctorWarnings names what holds memory when memory blocks new

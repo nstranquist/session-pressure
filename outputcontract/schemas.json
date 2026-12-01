@@ -3946,6 +3946,60 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "fsync_probe_available",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "fsync_samples",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "fsync_p50_ms",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_p99_ms",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_max_ms",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_slow_samples",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "fsync_window_seconds",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_stall_latched",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "fsync_stall_since",
+            "schema": {
+              "type": "string"
+            }
           }
         ]
       }
@@ -4423,6 +4477,20 @@
           },
           {
             "name": "swap_lag_max_growth_mb",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_stall_ms",
+            "required": true,
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_release_ms",
+            "required": true,
             "schema": {
               "type": "number"
             }
@@ -9572,6 +9640,12 @@
             "schema": {
               "ref": "nicos.session.pressure-swap-thrash-transition.v1"
             }
+          },
+          {
+            "name": "fsync_stall",
+            "schema": {
+              "ref": "nicos.session.pressure-fsync-stall-transition.v1"
+            }
           }
         ]
       }
@@ -9803,6 +9877,24 @@
           },
           {
             "name": "swap_lag_released",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "fsync_p99_ms",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_max_ms",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_stall_latched",
             "schema": {
               "type": "boolean"
             }
@@ -10401,6 +10493,85 @@
             "name": "agent_share_mb",
             "schema": {
               "type": "number"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "nicos.session.pressure-fsync-stall-transition.v1",
+      "description": "One fsync stall latch transition (entered, released) with the resident probe window and the episode's worst sync.",
+      "root": {
+        "type": "object",
+        "properties": [
+          {
+            "name": "state",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "entered",
+                "released"
+              ]
+            }
+          },
+          {
+            "name": "resumed",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "since",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "episode_seconds",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_p99_ms",
+            "required": true,
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_max_ms",
+            "required": true,
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "fsync_slow_samples",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "fsync_samples",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "worst_ms",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "coordinated_leases",
+            "required": true,
+            "schema": {
+              "type": "integer"
             }
           }
         ]

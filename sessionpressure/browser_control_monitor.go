@@ -75,7 +75,10 @@ func browserControlSamplingSnapshot(ctx context.Context, dir string) (BrowserCon
 // Recheck demand without taking a full host sample. An operator can enable
 // automatic recovery, or work can start waiting, during a normal two-minute
 // sleep. Both must receive fresh evidence without waiting for that sleep to end.
-func waitForResidentSample(ctx context.Context, dir string, policy Policy, delay time.Duration) bool {
+// wake ends the wait at once: the fsync probe signals it when a sync crosses
+// the stall limit, so a stall is judged within seconds, not at the next calm
+// sample 90 s later. A nil wake never fires.
+func waitForResidentSample(ctx context.Context, dir string, policy Policy, delay time.Duration, wake <-chan struct{}) bool {
 	deadline := time.Now().Add(delay)
 	timer := time.NewTimer(min(delay, 5*time.Second))
 	defer timer.Stop()
@@ -83,6 +86,8 @@ func waitForResidentSample(ctx context.Context, dir string, policy Policy, delay
 		select {
 		case <-ctx.Done():
 			return false
+		case <-wake:
+			return true
 		case <-timer.C:
 			remaining := time.Until(deadline)
 			if remaining <= 0 {

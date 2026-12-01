@@ -55,7 +55,17 @@ const (
 	// that the resident attributes to processes outside the coordinator
 	// does not queue agent work: queueing cannot end it, so the work runs
 	// with background disk I/O and the memory fit still applies.
-	ResourceHeadroomRuleVersion = "mac-resource-headroom-v3"
+	//
+	// v4 (2026-12-01): an fsync stall latched by the resident (fsync_stall.go)
+	// holds new work while other leases run (portable work goes remote), and
+	// a lone start runs, so under a stall the queue runs one lease at a time.
+	// In the 2026-12-01 replays about 28 test processes that each create,
+	// sync and delete fresh SQLite files stalled the file system's commits
+	// for 1 to 8 s within 45 to 312 s; 14 such processes ran 10 minutes
+	// without a stall. Every fsync on the volume waits out the stall, also
+	// from a process at background disk I/O priority, so the rule limits how
+	// many processes run, not their I/O priority.
+	ResourceHeadroomRuleVersion = "mac-resource-headroom-v4"
 
 	ResourceStepAdmit    = "admit"
 	ResourceStepThrottle = "throttle"
@@ -87,6 +97,10 @@ const (
 	// resourceHeadroomRuleVersionV2 keeps shadow rows from the 2026-11-17
 	// v2 install readable.
 	resourceHeadroomRuleVersionV2 = "mac-resource-headroom-v2"
+	// resourceHeadroomRuleVersionV3 keeps rows from the 2026-11-17 to
+	// 2026-12-01 v3 install readable.
+	resourceHeadroomRuleVersionV3 = "mac-resource-headroom-v3"
+	resourceReasonFsyncStall      = "fsync_stall"
 	resourceReasonDiskWrite       = "disk_write_high"
 	resourceReasonExternalThrash  = "external_thrash"
 	resourceReasonFairShare       = "fair_share"
@@ -182,8 +196,18 @@ type ResourceHeadroom struct {
 	Memory            MemoryHeadroom `json:"memory"`
 	CPU               CPUHeadroom    `json:"cpu"`
 	DiskWrite         DiskWriteState `json:"disk_write,omitempty"`
+	Fsync             FsyncHeadroom  `json:"fsync,omitzero"`
 	ReclaimableMB     int64          `json:"reclaimable_mb"`
 	ReclaimableFamily string         `json:"reclaimable_family,omitempty"`
+}
+
+// FsyncHeadroom is the fsync part of the resource view: the resident's probe
+// window and stall latch from the same sample as the memory view.
+type FsyncHeadroom struct {
+	Available    bool    `json:"available"`
+	P99MS        float64 `json:"p99_ms"`
+	MaxMS        float64 `json:"max_ms"`
+	StallLatched bool    `json:"stall_latched,omitempty"`
 }
 
 func roundTenth(value float64) float64 { return math.Round(value*10) / 10 }
@@ -206,6 +230,9 @@ func computeResourceHeadroom(snapshot Snapshot, haveSample bool, leases []WorkLe
 	}
 	if snapshot.DiskWrite != nil {
 		headroom.DiskWrite = snapshot.DiskWrite.State
+	}
+	if snapshot.FsyncProbeAvailable {
+		headroom.Fsync = FsyncHeadroom{Available: true, P99MS: snapshot.FsyncP99MS, MaxMS: snapshot.FsyncMaxMS, StallLatched: snapshot.FsyncStallLatched}
 	}
 	if family, ok := TopReclaimableMemoryFamily(snapshot.MemoryFamilies); ok {
 		headroom.ReclaimableMB, headroom.ReclaimableFamily = int64(family.ReclaimableMB), family.Family
@@ -259,6 +286,8 @@ type ShadowResourceDecision struct {
 	HeadroomCores  float64 `json:"headroom_cores"`
 	DiskWrite      string  `json:"disk_write,omitempty"`
 	ReclaimableMB  int64   `json:"reclaimable_mb,omitempty"`
+	// FsyncP99MS is the probe p99 while an fsync stall is latched.
+	FsyncP99MS float64 `json:"fsync_p99_ms,omitempty"`
 }
 
 // Label is the compact closed-vocabulary form stored on work events.
@@ -283,7 +312,9 @@ var (
 	resourceDimensions = []string{ResourceDimensionNone, ResourceDimensionSample, ResourceDimensionLevel, ResourceDimensionSwap, ResourceDimensionMemory, ResourceDimensionCPU, ResourceDimensionIO}
 	resourceReasons    = []string{resourceReasonFits, resourceReasonNoSample, resourceReasonCritical, resourceReasonRedV1, resourceReasonRedLane,
 		resourceReasonThrash, resourceReasonNoRoom, resourceReasonProgress, resourceReasonPartial, resourceReasonSaturated, resourceReasonDiskWrite,
-		resourceReasonFairShare, resourceReasonReclaim, resourceReasonPortable, resourceReasonExternalThrash}
+		resourceReasonFairShare, resourceReasonReclaim, resourceReasonPortable, resourceReasonExternalThrash, resourceReasonFsyncStall}
+	// resourceRuleVersions are the rule versions a work event may carry.
+	resourceRuleVersions = []string{ResourceHeadroomRuleVersion, resourceHeadroomRuleVersionV1, resourceHeadroomRuleVersionV2, resourceHeadroomRuleVersionV3}
 )
 
 func validShadowResourceDecision(label string) bool {
@@ -352,6 +383,19 @@ func decideResourceAdmission(headroom ResourceHeadroom, request ResourceRequest)
 	case memory.SwapThrashLatched || memory.SwapOutMBPerSecond >= headroomSwapOutRefuseMBPerSecond:
 		return away(ResourceDimensionSwap, resourceReasonThrash, max(request.PredictedPeakMB, 1))
 	}
+	// An fsync stall is not a memory quantity: no deficit to relieve. Work
+	// that would add file I/O waits (or goes remote) while other leases run,
+	// so the number of processes that sync at once stops growing. A lone
+	// start runs: no lease of ours is there to wait for. Background disk I/O
+	// is not applied for the stall, because the stall is in the file
+	// system's commits, which a throttled process still shares.
+	fsyncStall := headroom.Fsync.Available && headroom.Fsync.StallLatched
+	if fsyncStall {
+		decision.FsyncP99MS = headroom.Fsync.P99MS
+		if request.RunningLeases > 0 {
+			return away(ResourceDimensionIO, resourceReasonFsyncStall, 0)
+		}
+	}
 	if deficit := request.PredictedPeakMB - memory.HeadroomMB; deficit > 0 {
 		if request.RunningLeases == 0 {
 			return throttle(1, ResourceDimensionMemory, resourceReasonProgress)
@@ -381,6 +425,9 @@ func decideResourceAdmission(headroom ResourceHeadroom, request ResourceRequest)
 	}
 	if decision.BackgroundIO {
 		return throttle(int(math.Ceil(request.PredictedCores)), ResourceDimensionIO, resourceReasonDiskWrite)
+	}
+	if fsyncStall {
+		return set(ResourceStepAdmit, ResourceDimensionIO, resourceReasonFsyncStall)
 	}
 	// Fair share: under warning the session that already holds most of the
 	// in-flight cost gets half its predicted parallelism, so other sessions
@@ -509,9 +556,13 @@ func (decision ShadowResourceDecision) apply(event *WorkEvent) {
 
 // Detail is the one-line reason for people and logs.
 func (decision ShadowResourceDecision) Detail() string {
-	return fmt.Sprintf("%s (%s, %s): predicted %d MB and %.1f cores (%s, %d samples) against headroom %d MB and %.1f cores",
+	detail := fmt.Sprintf("%s (%s, %s): predicted %d MB and %.1f cores (%s, %d samples) against headroom %d MB and %.1f cores",
 		decision.Step, decision.Dimension, decision.Reason, decision.PredictedPeak, decision.PredictedCores,
 		decision.CoresSource, decision.CoreSamples, decision.HeadroomMB, decision.HeadroomCores)
+	if decision.FsyncP99MS > 0 {
+		detail += fmt.Sprintf("; fsync stall, probe p99 %.0f ms", decision.FsyncP99MS)
+	}
+	return detail
 }
 
 // ReadResourceHeadroom assembles the resource view (memory, CPU, disk write,

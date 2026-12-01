@@ -57,12 +57,17 @@ type Thresholds struct {
 	// SwapLagMaxGrowthMB is the swap growth the window tolerates (default 256).
 	SwapLagReleaseMinutes float64 `json:"swap_lag_release_minutes,omitempty"`
 	SwapLagMaxGrowthMB    float64 `json:"swap_lag_max_growth_mb,omitempty"`
-	TreeWarningMB         float64 `json:"tree_warning_mb"`
-	TreeRedMB             float64 `json:"tree_red_mb"`
-	TreeCriticalMB        float64 `json:"tree_critical_mb"`
-	AgentTotalWarningMB   float64 `json:"agent_total_warning_mb"`
-	AgentTotalRedMB       float64 `json:"agent_total_red_mb"`
-	AgentTotalCriticalMB  float64 `json:"agent_total_critical_mb"`
+	// Fsync stall limits for the resident probe, in milliseconds. Two probe
+	// syncs at or over FsyncStallMS inside one minute latch a stall; a whole
+	// minute under FsyncReleaseMS releases it.
+	FsyncStallMS         float64 `json:"fsync_stall_ms"`
+	FsyncReleaseMS       float64 `json:"fsync_release_ms"`
+	TreeWarningMB        float64 `json:"tree_warning_mb"`
+	TreeRedMB            float64 `json:"tree_red_mb"`
+	TreeCriticalMB       float64 `json:"tree_critical_mb"`
+	AgentTotalWarningMB  float64 `json:"agent_total_warning_mb"`
+	AgentTotalRedMB      float64 `json:"agent_total_red_mb"`
+	AgentTotalCriticalMB float64 `json:"agent_total_critical_mb"`
 	// RSSEscalationFreePercent holds the tree and agent-total RSS rungs at
 	// warning while kernel free memory is above it. Summed RSS double counts
 	// shared pages, so on a large host it can pass red with 90% free. 0 is
@@ -576,6 +581,8 @@ func basePolicy(workLimits WorkLimits) Policy {
 			SwapOutWarningMBPerSecond: 8,
 			SwapOutThrashMBPerSecond:  32,
 			SwapOutReleaseMBPerSecond: 16,
+			FsyncStallMS:              defaultFsyncStallMS,
+			FsyncReleaseMS:            defaultFsyncReleaseMS,
 		},
 		ResourceBudgets: ResourceBudgets{
 			// MaxSelfRSSMB comes from memory_levels.json (guard_max_self_rss_mb).
@@ -752,6 +759,9 @@ func (policy Policy) Validate() error {
 	}
 	if t.SwapLagMaxGrowthMB < 0 {
 		return errors.New("swap_lag_max_growth_mb must not be negative")
+	}
+	if !(0 < t.FsyncReleaseMS && t.FsyncReleaseMS < t.FsyncStallMS) {
+		return errors.New("fsync thresholds must satisfy 0 < fsync_release_ms < fsync_stall_ms")
 	}
 	if !(t.TreeWarningMB < t.TreeRedMB && t.TreeRedMB < t.TreeCriticalMB) {
 		return errors.New("tree thresholds must satisfy warning < red < critical")
@@ -953,6 +963,12 @@ func LoadPolicy(path string, physicalMemoryMB float64) (Policy, bool, error) {
 	}
 	if policy.Thresholds.SwapOutReleaseMBPerSecond == 0 {
 		policy.Thresholds.SwapOutReleaseMBPerSecond = defaults.Thresholds.SwapOutReleaseMBPerSecond
+	}
+	if policy.Thresholds.FsyncStallMS == 0 {
+		policy.Thresholds.FsyncStallMS = defaults.Thresholds.FsyncStallMS
+	}
+	if policy.Thresholds.FsyncReleaseMS == 0 {
+		policy.Thresholds.FsyncReleaseMS = defaults.Thresholds.FsyncReleaseMS
 	}
 	if policy.ResourceBudgets.MaxSampleCPUTimeMS == 0 {
 		policy.ResourceBudgets.MaxSampleCPUTimeMS = defaults.ResourceBudgets.MaxSampleCPUTimeMS

@@ -35,6 +35,7 @@ func TestDefaultPolicyOldMacKeepsTunedLadder(t *testing.T) {
 		FreeWarningPercent: 25, FreeRedPercent: 15, FreeCriticalPercent: 8,
 		SwapWarningMB: 4096, SwapRedMB: 8192, SwapCriticalMB: 12288,
 		SwapOutWarningMBPerSecond: 8, SwapOutThrashMBPerSecond: 32, SwapOutReleaseMBPerSecond: 16,
+		FsyncStallMS: 500, FsyncReleaseMS: 250,
 		TreeWarningMB: 3072, TreeRedMB: 5120, TreeCriticalMB: 7168,
 		AgentTotalWarningMB: 8192, AgentTotalRedMB: 11264, AgentTotalCriticalMB: 13312,
 		RSSEscalationFreePercent: 0,

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/notifyinbox"
+	"github.com/nstranquist/session-pressure/internal/telemetry"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -291,6 +292,11 @@ func configureMonitor(dir string, sampler *sessionpressure.Sampler, store *sessi
 	monitor := sessionpressure.NewMonitor(sampler, store, policy)
 	monitor.DiskObserver = sessionpressure.NewDiskWriteObserver(dir, policy.DiskWrite)
 	monitor.DiskNotifier = notifyDiskWriteAlert
+	// Policy validation keeps the stall limit positive, so the probe always runs.
+	stall := policy.Thresholds.FsyncStallMS
+	monitor.FsyncProbe = sessionpressure.NewFsyncProbe(dir, time.Duration(stall*float64(time.Millisecond)))
+	monitor.FsyncStallNotifier = recordFsyncStall
+	monitor.FsyncHourNotifier = func(hour sessionpressure.FsyncHour) error { return recordFsyncHour(hour, stall) }
 	monitor.WorkCoordinator = workCoordinator
 	monitor.QueueStallNotifier = notifyQueueStall
 	if monitor.ProcessGuard != nil {
@@ -406,6 +412,32 @@ func notifyDiskWriteAlert(alert sessionpressure.DiskWriteAlert) error {
 }
 
 // notifyQueueStall raises one toast per stall episode (work queue v2 slice 5).
+// recordFsyncStall exports one fsync stall latch transition to the product
+// telemetry source. The resident event in the session-pressure store is the
+// durable record; this row makes the episode visible to ndev telemetry.
+func recordFsyncStall(transition sessionpressure.FsyncStallTransition) error {
+	return telemetry.RecordResidentEvent(telemetry.FsyncStallEvent, time.Now(), map[string]any{
+		"state": transition.State, "resumed": transition.Resumed,
+		"episode_seconds": transition.EpisodeSeconds, "worst_ms": transition.WorstMS,
+		"fsync_p99_ms": transition.P99MS, "fsync_max_ms": transition.MaxMS,
+		"fsync_slow_samples": transition.SlowSamples, "fsync_samples": transition.Samples,
+		"coordinated_leases": transition.CoordinatedLeases,
+	})
+}
+
+// recordFsyncHour exports the fsync probe summary since the last drain.
+func recordFsyncHour(hour sessionpressure.FsyncHour, stallMS float64) error {
+	at := hour.From
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return telemetry.RecordResidentEvent(telemetry.FsyncLatencyEvent, at, map[string]any{
+		"samples": hour.Samples, "failures": hour.Failures,
+		"p50_ms": hour.P50MS, "p99_ms": hour.P99MS, "max_ms": hour.MaxMS,
+		"slow_samples": hour.SlowSamples, "stall_limit_ms": stallMS,
+	})
+}
+
 func notifyQueueStall(stall sessionpressure.QueueStall) error {
 	body := fmt.Sprintf("Work queue idle for %ds: %d of %d capacity used while a %s waiter (weight %d) fits. Selector: %s.",
 		stall.DurationMS/1000, stall.Used, stall.EffectiveCapacity, stall.Class, stall.Weight, stall.DecisionReason)

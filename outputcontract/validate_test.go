@@ -12,8 +12,8 @@ func TestEmbeddedDocumentValid(t *testing.T) {
 	if doc.SchemaVersion != 1 {
 		t.Fatalf("SchemaVersion = %d, want 1", doc.SchemaVersion)
 	}
-	if len(doc.Schemas) != 197 {
-		t.Fatalf("len(Schemas) = %d, want 197", len(doc.Schemas))
+	if len(doc.Schemas) != 198 {
+		t.Fatalf("len(Schemas) = %d, want 198", len(doc.Schemas))
 	}
 	if err := ValidateDocument(doc); err != nil {
 		t.Fatalf("ValidateDocument(Document()) failed: %v", err)

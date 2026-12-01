@@ -250,7 +250,23 @@ type Snapshot struct {
 	SwapCalmStartUsedMB float64 `json:"swap_calm_start_used_mb,omitempty"`
 	// SwapLagReleased reports that sticky swap use did not escalate a live
 	// warning to red because the calm window held (Thresholds.SwapLagReleaseMinutes).
-	SwapLagReleased         bool                    `json:"swap_lag_released,omitempty"`
+	SwapLagReleased bool `json:"swap_lag_released,omitempty"`
+	// Fsync latency is the resident probe's window (fsync_probe.go): a 4 KiB
+	// rewrite plus fsync(2) in the state directory every 2 s, summarized over
+	// the last 60 s. It is the commit wait of every SQLite store on the
+	// volume. Admission samplers project it from fresh resident evidence.
+	FsyncProbeAvailable bool    `json:"fsync_probe_available,omitempty"`
+	FsyncSamples        int     `json:"fsync_samples,omitempty"`
+	FsyncP50MS          float64 `json:"fsync_p50_ms,omitempty"`
+	FsyncP99MS          float64 `json:"fsync_p99_ms,omitempty"`
+	FsyncMaxMS          float64 `json:"fsync_max_ms,omitempty"`
+	FsyncSlowSamples    int     `json:"fsync_slow_samples,omitempty"`
+	FsyncWindowSeconds  float64 `json:"fsync_window_seconds,omitempty"`
+	// FsyncStallLatched is the resident's hysteretic stall verdict
+	// (Thresholds.FsyncStallMS). Resource admission queues new work behind
+	// running leases while it holds; FsyncStallSince is the latch entry.
+	FsyncStallLatched       bool                    `json:"fsync_stall_latched,omitempty"`
+	FsyncStallSince         time.Time               `json:"fsync_stall_since,omitzero"`
 	LogicalCPUCount         int                     `json:"logical_cpu_count"`
 	HostCPUPercent          float64                 `json:"host_cpu_percent"`
 	HostCPUAvailable        bool                    `json:"host_cpu_available"`

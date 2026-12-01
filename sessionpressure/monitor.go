@@ -173,7 +173,14 @@ type Monitor struct {
 	Now               func() time.Time
 	DiskObserver      *DiskWriteObserver
 	DiskNotifier      func(DiskWriteAlert) error
-	ProcessGuard      *ProcessGuard
+	// FsyncProbe measures the store commit wait (fsync_probe.go). Nil turns
+	// the fsync signal off. FsyncStallNotifier and FsyncHourNotifier export
+	// latch transitions and the hourly latency summary to the product
+	// telemetry source; nil skips the export, never the resident event.
+	FsyncProbe         *FsyncProbe
+	FsyncStallNotifier func(FsyncStallTransition) error
+	FsyncHourNotifier  func(FsyncHour) error
+	ProcessGuard       *ProcessGuard
 	// WorkCoordinator and QueueStallNotifier enable the stall guard
 	// (work_stall.go). Nil coordinator disables it.
 	WorkCoordinator    *WorkCoordinator
@@ -277,7 +284,7 @@ func (stats *monitorStats) recordEventBytes(event string, bytes int64) {
 	if bytes <= 0 {
 		return
 	}
-	if event == "state_transition" || event == "sample_recovered" || event == "resource_cleanup_error" || event == "resource_cleanup_recovered" || event == SwapThrashTransitionEvent {
+	if event == "state_transition" || event == "sample_recovered" || event == "resource_cleanup_error" || event == "resource_cleanup_recovered" || event == SwapThrashTransitionEvent || event == FsyncStallTransitionEvent {
 		stats.transitionEventMaxBytes = max(stats.transitionEventMaxBytes, bytes)
 		return
 	}
@@ -486,11 +493,36 @@ func (monitor *Monitor) Run(ctx context.Context) error {
 			}
 		}()
 	}
+	if monitor.FsyncProbe != nil {
+		fsyncContext, cancelFsyncProbe := context.WithCancel(ctx)
+		fsyncProbeDone := make(chan struct{})
+		go func() {
+			defer close(fsyncProbeDone)
+			_ = monitor.FsyncProbe.Run(fsyncContext)
+		}()
+		defer func() {
+			cancelFsyncProbe()
+			// A probe stuck in a stalled fsync cannot be interrupted; do not
+			// hold the resident exit on it.
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-fsyncProbeDone:
+			case <-timer.C:
+			}
+			// The partial hour still reaches history across a planned restart.
+			if summary, ok := monitor.FsyncProbe.DrainHour(); ok && monitor.FsyncHourNotifier != nil {
+				_ = monitor.FsyncHourNotifier(summary)
+			}
+		}()
+	}
 	lastLevel := Level("")
 	consecutive := 0
 	lastMemoryLevel := Level("")
 	memoryConsecutive := 0
 	var swapLatch swapThrashLatch
+	var fsyncLatch fsyncStallLatch
+	fsyncHour := monitor.Now().UTC().Truncate(time.Hour)
 	lastPersist := time.Time{}
 	lastTransitionPersist := time.Time{}
 	lastAttempt := time.Time{}
@@ -510,6 +542,7 @@ func (monitor *Monitor) Run(ctx context.Context) error {
 	if latest, ok := monitor.Store.ReadLatest(); ok {
 		lastStorageLevel = latest.Storage.Level
 		swapLatch.resume(latest, monitor.Now().UTC())
+		fsyncLatch.resume(latest, monitor.Now().UTC())
 		if age := monitor.Now().UTC().Sub(latest.Timestamp); age >= -5*time.Second && age <= 10*time.Minute {
 			memoryHistory = append(memoryHistory, memoryObservation{Timestamp: latest.Timestamp, FreePercent: float64(latest.FreePercent)})
 		}
@@ -605,6 +638,9 @@ func (monitor *Monitor) Run(ctx context.Context) error {
 				}
 				stats.recordEventBytes(SwapThrashTransitionEvent, monitor.Store.BytesForDay(snapshot.Timestamp)-beforeBytes)
 			}
+			if err := monitor.observeFsync(&snapshot, &fsyncLatch, &fsyncHour, &stats); err != nil {
+				return err
+			}
 			snapshot.TelemetryBytesToday = monitor.Store.BytesForDay(snapshot.Timestamp)
 			stats.apply(&snapshot, monitor.Policy)
 			snapshot = Evaluate(snapshot, monitor.Policy)
@@ -668,12 +704,52 @@ func (monitor *Monitor) Run(ctx context.Context) error {
 				lastPrune = pruneAt
 			}
 		}
-		delay := time.Duration(monitor.Policy.IntervalSeconds(lastLevel)) * time.Second
+		delay := residentSampleDelay(monitor.Policy, lastLevel, fsyncLatch.latched)
 		delay = recoverySampleDelay(ctx, monitor.Store.Dir, monitor.Policy, delay)
-		if !waitForResidentSample(ctx, monitor.Store.Dir, monitor.Policy, delay) {
+		if !waitForResidentSample(ctx, monitor.Store.Dir, monitor.Policy, delay, monitor.FsyncProbe.Wake()) {
 			return nil
 		}
 	}
+}
+
+// residentSampleDelay is the resident's sleep before its next sample. A
+// latched fsync stall caps it so admission reads a fresh verdict and the
+// release shows soon after the probe window turns calm.
+func residentSampleDelay(policy Policy, level Level, fsyncLatched bool) time.Duration {
+	delay := time.Duration(policy.IntervalSeconds(level)) * time.Second
+	if fsyncLatched {
+		delay = min(delay, fsyncStallLatchedSampleInterval)
+	}
+	return delay
+}
+
+// observeFsync puts the probe window on the snapshot, advances the stall
+// latch, and records transitions and the hourly summary. A failed resident
+// event append ends the run like every other resident append; a failed
+// product export does not.
+func (monitor *Monitor) observeFsync(snapshot *Snapshot, latch *fsyncStallLatch, hour *time.Time, stats *monitorStats) error {
+	if monitor.FsyncProbe == nil {
+		return nil
+	}
+	now := monitor.Now().UTC()
+	applyFsyncWindow(snapshot, monitor.FsyncProbe.Window(now))
+	if transition, changed := latch.advance(snapshot, monitor.Policy.Thresholds); changed {
+		beforeBytes := monitor.Store.BytesForDay(snapshot.Timestamp)
+		if err := monitor.Store.AppendEvent(TelemetryEvent{Timestamp: snapshot.Timestamp, Event: FsyncStallTransitionEvent, FsyncStall: &transition}); err != nil {
+			return err
+		}
+		stats.recordEventBytes(FsyncStallTransitionEvent, monitor.Store.BytesForDay(snapshot.Timestamp)-beforeBytes)
+		if monitor.FsyncStallNotifier != nil {
+			_ = monitor.FsyncStallNotifier(transition)
+		}
+	}
+	if current := now.Truncate(time.Hour); current.After(*hour) {
+		*hour = current
+		if summary, ok := monitor.FsyncProbe.DrainHour(); ok && monitor.FsyncHourNotifier != nil {
+			_ = monitor.FsyncHourNotifier(summary)
+		}
+	}
+	return nil
 }
 
 // ErrPolicyChanged ends a resident run when the persisted policy differs from
