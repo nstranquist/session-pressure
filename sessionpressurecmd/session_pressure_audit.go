@@ -11,7 +11,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/atomicfile"
@@ -34,9 +37,12 @@ const (
 	pressureAuditCleanupDurationFailMS         = 15_000.0
 	pressureAuditCleanupRSSWarnMB              = 64.0
 	pressureAuditCleanupRSSFailMB              = 128.0
-	// Version 6 invalidates privacy verdicts from before closed factory mode labels.
-	cliAuditCacheSchemaVersion = 6
+	// Version 9 adds device/inode identity and 4-hour buckets for immutable
+	// past-day shards, and preserves non-expired entries across shorter windows.
+	cliAuditCacheSchemaVersion = 9
 	cliAuditCacheMaximumBytes  = 4 << 20
+	cliAuditCacheRetention     = 30 * 24 * time.Hour
+	cliAuditBucketDuration     = 4 * time.Hour
 )
 
 type pressureAuditFinding struct {
@@ -116,20 +122,38 @@ type cliAuditCache struct {
 	Entries       map[string]cliAuditCacheEntry `json:"entries"`
 }
 
+type cliAuditHourBucket struct {
+	HourStartUnix int64          `json:"h"`
+	StartOffset   int64          `json:"s"`
+	EndOffset     int64          `json:"e"`
+	MinUnixNano   int64          `json:"min,omitempty"`
+	MaxUnixNano   int64          `json:"max,omitempty"`
+	ValidationErr int            `json:"ve,omitempty"`
+	ValidationCls map[string]int `json:"vc,omitempty"`
+	Counts        map[string]int `json:"c,omitempty"`
+	Effective     map[string]int `json:"eff,omitempty"`
+}
+
 type cliAuditCacheEntry struct {
-	SizeBytes           int64              `json:"size_bytes"`
-	ModUnixNano         int64              `json:"mod_unix_nano"`
-	Mode                uint32             `json:"mode"`
-	ContentDigest       string             `json:"content_digest"`
-	CompleteEventWindow bool               `json:"complete_event_window"`
-	FirstEventUnixNano  int64              `json:"first_event_unix_nano,omitempty"`
-	LastEventUnixNano   int64              `json:"last_event_unix_nano,omitempty"`
-	JSONL               pressureAuditJSONL `json:"jsonl"`
-	Counts              map[string]int     `json:"counts,omitempty"`
-	Effective           map[string]int     `json:"effective,omitempty"`
+	Dev                 uint64               `json:"dev,omitempty"`
+	Ino                 uint64               `json:"ino,omitempty"`
+	SizeBytes           int64                `json:"size_bytes"`
+	ModUnixNano         int64                `json:"mod_unix_nano"`
+	Mode                uint32               `json:"mode"`
+	ContentDigest       string               `json:"content_digest"`
+	CompleteEventWindow bool                 `json:"complete_event_window"`
+	FirstEventUnixNano  int64                `json:"first_event_unix_nano,omitempty"`
+	LastEventUnixNano   int64                `json:"last_event_unix_nano,omitempty"`
+	JSONL               pressureAuditJSONL   `json:"jsonl"`
+	Counts              map[string]int       `json:"counts,omitempty"`
+	Effective           map[string]int       `json:"effective,omitempty"`
+	HourBuckets         []cliAuditHourBucket `json:"hour_buckets,omitempty"`
 }
 
 type auditFileSignature struct {
+	Dev         uint64
+	Ino         uint64
+	HasDevIno   bool
 	SizeBytes   int64
 	ModUnixNano int64
 	Mode        uint32
@@ -728,29 +752,60 @@ func pressureWorkCapacityInvariant(status sessionpressure.WorkStatus) (overcommi
 }
 
 func auditPressureTelemetry(runtime pressureRuntime, since, now time.Time, launchd sessionpressure.LaunchdStatus, latest sessionpressure.Snapshot, hasLatest bool) pressureAuditCategory {
-	pressureScanStarted := time.Now()
-	storeAudit := scanPressureJSONL(runtime.dir, since, now)
-	pressureScanDuration := time.Since(pressureScanStarted)
-	cliScanStarted := time.Now()
-	cliAudit, eventCounts, effective, cliCache := scanCLIOperationTelemetry(filepath.Join(runtime.dir, "cli-audit-cache-v1.json"), since, now)
-	cliScanDuration := time.Since(cliScanStarted)
-	writerReadStarted := time.Now()
-	writer := telemetry.ReadCLIWriterHealthSince(since)
-	recentWriter := telemetry.ReadCLIWriterHealthSince(now.Add(-2 * time.Hour))
-	currentControllerWriter := telemetry.CLIWriterHealthReport{}
-	currentControllerSince := time.Time{}
-	currentControllerEvidence := false
-	if writerSince, ok := pressureCurrentControllerWriterSince(now, launchd); ok {
-		currentControllerSince = writerSince
-		currentControllerWriter = telemetry.ReadCLIWriterHealthSince(currentControllerSince)
-		currentControllerEvidence = currentControllerWriter.Known && currentControllerWriter.Attempted > 0
-	}
-	productWriter := telemetry.ReadProductWriterHealthSince(since)
-	writerReadDuration := time.Since(writerReadStarted)
-	eventReadStarted := time.Now()
-	eventReadSince := pressureCurrentControllerReadSince(since, now, launchd)
-	events, eventErr := runtime.store.ReadEvents(10_000, eventReadSince)
-	eventReadDuration := time.Since(eventReadStarted)
+	var (
+		storeAudit                pressureAuditJSONL
+		pressureScanDuration      time.Duration
+		cliAudit                  pressureAuditJSONL
+		eventCounts               map[string]int
+		effective                 map[string]int
+		cliCache                  cliAuditCacheStats
+		cliScanDuration           time.Duration
+		writer                    telemetry.CLIWriterHealthReport
+		recentWriter              telemetry.CLIWriterHealthReport
+		currentControllerWriter   telemetry.CLIWriterHealthReport
+		currentControllerSince    time.Time
+		currentControllerEvidence bool
+		productWriter             telemetry.CLIWriterHealthReport
+		writerReadDuration        time.Duration
+		events                    []sessionpressure.TelemetryEvent
+		eventErr                  error
+		eventReadDuration         time.Duration
+	)
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		started := time.Now()
+		storeAudit = scanPressureJSONL(runtime.dir, since, now)
+		pressureScanDuration = time.Since(started)
+	}()
+	go func() {
+		defer wg.Done()
+		started := time.Now()
+		cliAudit, eventCounts, effective, cliCache = scanCLIOperationTelemetry(filepath.Join(runtime.dir, "cli-audit-cache-v1.json"), since, now)
+		cliScanDuration = time.Since(started)
+	}()
+	go func() {
+		defer wg.Done()
+		started := time.Now()
+		writer = telemetry.ReadCLIWriterHealthSince(since)
+		recentWriter = telemetry.ReadCLIWriterHealthSince(now.Add(-2 * time.Hour))
+		if writerSince, ok := pressureCurrentControllerWriterSince(now, launchd); ok {
+			currentControllerSince = writerSince
+			currentControllerWriter = telemetry.ReadCLIWriterHealthSince(currentControllerSince)
+			currentControllerEvidence = currentControllerWriter.Known && currentControllerWriter.Attempted > 0
+		}
+		productWriter = telemetry.ReadProductWriterHealthSince(since)
+		writerReadDuration = time.Since(started)
+	}()
+	go func() {
+		defer wg.Done()
+		started := time.Now()
+		eventReadSince := pressureCurrentControllerReadSince(since, now, launchd)
+		events, eventErr = runtime.store.ReadEvents(10_000, eventReadSince)
+		eventReadDuration = time.Since(started)
+	}()
+	wg.Wait()
 	requestedEvents := pressureTelemetryEventsSince(events, since)
 	residentStarts, residentStops, sampleErrors, cleanupErrors := 0, 0, 0, 0
 	for _, event := range requestedEvents {
@@ -1211,19 +1266,25 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 	cache, cacheErr := readCLIAuditCache(cachePath)
 	stats := cliAuditCacheStats{LoadError: cacheErr != nil}
 	type cliScanResult struct {
-		jsonl               pressureAuditJSONL
-		counts              map[string]int
-		effective           map[string]int
-		cacheKey            string
-		cache               *cliAuditCacheEntry
-		cacheHit            bool
-		incrementalHit      bool
-		completeEventWindow bool
-		firstEventUnixNano  int64
-		lastEventUnixNano   int64
+		jsonl          pressureAuditJSONL
+		counts         map[string]int
+		effective      map[string]int
+		cacheKey       string
+		cache          *cliAuditCacheEntry
+		cacheHit       bool
+		incrementalHit bool
 	}
 	results := make(chan cliScanResult, len(paths))
-	semaphore := make(chan struct{}, 4)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 4 {
+		workers = 4
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	semaphore := make(chan struct{}, workers)
+	sinceNS := since.UnixNano()
+	untilNS := now.Add(5 * time.Minute).UnixNano()
 	for _, path := range paths {
 		path := path
 		go func() {
@@ -1238,64 +1299,137 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 				}
 				return
 			}
-			local := cliScanResult{
-				jsonl: pressureAuditJSONL{ValidationClasses: map[string]int{}}, counts: map[string]int{}, effective: map[string]int{},
-				cacheKey: cacheKey, completeEventWindow: true,
+			if cachedOK && len(cached.HourBuckets) > 0 && cliAuditCacheEntryFileMatches(path, cached, now) {
+				if windowJSONL, windowCounts, windowEffective, partialRead, ok := evalCLIAuditEntryWindow(path, cached, sinceNS, untilNS); ok {
+					results <- cliScanResult{
+						jsonl: windowJSONL, counts: windowCounts, effective: windowEffective,
+						cacheKey: cacheKey, cache: &cached, cacheHit: true, incrementalHit: partialRead,
+					}
+					return
+				}
 			}
+			local := cliScanResult{
+				jsonl:     pressureAuditJSONL{ValidationClasses: map[string]int{}},
+				counts:    map[string]int{},
+				effective: map[string]int{},
+				cacheKey:  cacheKey,
+			}
+			fullJSONL := pressureAuditJSONL{ValidationClasses: map[string]int{}}
+			fullCounts := map[string]int{}
+			fullEffective := map[string]int{}
+			bucketsByHour := map[int64]*cliAuditHourBucket{}
+			var firstEventUnixNano, lastEventUnixNano int64
+
 			before, beforeErr := auditFileSignatureAt(path)
-			scanLine := func(line []byte) error {
+			recordEvent := func(line []byte, startOff, endOff int64) (parseErr bool, windowValErr bool, fullValErr bool) {
 				var event telemetry.Event
 				if err := json.Unmarshal(line, &event); err != nil {
-					return err
+					return true, false, false
 				}
 				at, err := time.Parse(time.RFC3339Nano, event.TS)
 				if err != nil {
-					return err
+					return true, false, false
 				}
 				eventUnixNano := at.UnixNano()
-				if local.firstEventUnixNano == 0 || eventUnixNano < local.firstEventUnixNano {
-					local.firstEventUnixNano = eventUnixNano
+				if firstEventUnixNano == 0 || eventUnixNano < firstEventUnixNano {
+					firstEventUnixNano = eventUnixNano
 				}
-				if eventUnixNano > local.lastEventUnixNano {
-					local.lastEventUnixNano = eventUnixNano
+				if eventUnixNano > lastEventUnixNano {
+					lastEventUnixNano = eventUnixNano
 				}
-				if at.Before(since) || at.After(now.Add(5*time.Minute)) {
-					local.completeEventWindow = false
-					return nil
-				}
-				if violations := telemetry.ValidateEventPrivacy(event); len(violations) > 0 {
-					for _, violation := range violations {
-						local.jsonl.ValidationClasses[violation.Path+":"+violation.Kind]++
+				inWindow := eventUnixNano >= sinceNS && eventUnixNano <= untilNS
+
+				hourStart := at.UTC().Truncate(cliAuditBucketDuration).Unix()
+				b := bucketsByHour[hourStart]
+				if b == nil {
+					b = &cliAuditHourBucket{
+						HourStartUnix: hourStart,
+						StartOffset:   startOff,
+						EndOffset:     endOff,
+						MinUnixNano:   eventUnixNano,
+						MaxUnixNano:   eventUnixNano,
 					}
-					return fmt.Errorf("privacy validation failed")
+					bucketsByHour[hourStart] = b
+				} else {
+					if startOff < b.StartOffset {
+						b.StartOffset = startOff
+					}
+					if endOff > b.EndOffset {
+						b.EndOffset = endOff
+					}
+					if eventUnixNano < b.MinUnixNano {
+						b.MinUnixNano = eventUnixNano
+					}
+					if eventUnixNano > b.MaxUnixNano {
+						b.MaxUnixNano = eventUnixNano
+					}
 				}
-				local.counts[event.Event]++
+
+				if violations := telemetry.ValidateEventPrivacy(event); len(violations) > 0 {
+					if b.ValidationCls == nil {
+						b.ValidationCls = map[string]int{}
+					}
+					for _, violation := range violations {
+						cls := violation.Path + ":" + violation.Kind
+						fullJSONL.ValidationClasses[cls]++
+						b.ValidationCls[cls]++
+						if inWindow {
+							local.jsonl.ValidationClasses[cls]++
+						}
+					}
+					b.ValidationErr++
+					return false, inWindow, true
+				}
+				fullCounts[event.Event]++
+				if b.Counts == nil {
+					b.Counts = map[string]int{}
+				}
+				b.Counts[event.Event]++
+				if inWindow {
+					local.counts[event.Event]++
+				}
 				if event.Event == "toolguard.decision" {
 					if decision, _ := event.Attrs["decision"].(string); decision != "" {
-						local.effective[decision]++
+						fullEffective[decision]++
+						if b.Effective == nil {
+							b.Effective = map[string]int{}
+						}
+						b.Effective[decision]++
+						if inWindow {
+							local.effective[decision]++
+						}
 					}
 				}
-				return nil
+				return false, false, false
 			}
+
 			if beforeErr == nil && cachedOK && cliAuditCacheEntryAppendable(path, cached, before, since, now) {
 				local.jsonl = clonePressureAuditJSONL(cached.JSONL)
 				local.counts = cloneAuditCounts(cached.Counts)
 				local.effective = cloneAuditCounts(cached.Effective)
+				fullJSONL = clonePressureAuditJSONL(cached.JSONL)
+				fullCounts = cloneAuditCounts(cached.Counts)
+				fullEffective = cloneAuditCounts(cached.Effective)
+				for _, b := range cached.HourBuckets {
+					bc := cloneCLIAuditHourBucket(b)
+					bucketsByHour[bc.HourStartUnix] = &bc
+				}
 				local.cacheHit = true
 				local.incrementalHit = true
-				local.completeEventWindow = cached.CompleteEventWindow
-				local.firstEventUnixNano = cached.FirstEventUnixNano
-				local.lastEventUnixNano = cached.LastEventUnixNano
-				scanAuditJSONLFileFromOffset(path, cached.SizeBytes, &local.jsonl, scanLine)
+				firstEventUnixNano = cached.FirstEventUnixNano
+				lastEventUnixNano = cached.LastEventUnixNano
+				scanCLIAuditJSONLFromOffset(path, cached.SizeBytes, &local.jsonl, &fullJSONL, recordEvent)
 			} else {
-				scanAuditJSONLFile(path, &local.jsonl, scanLine)
+				scanCLIAuditJSONLFile(path, &local.jsonl, &fullJSONL, recordEvent)
 			}
-			if beforeErr == nil && local.jsonl.InsecureFiles == 0 {
+			if beforeErr == nil && fullJSONL.InsecureFiles == 0 {
 				if digest, stable := digestStableAuditFile(path, before); stable {
 					entry := cliAuditCacheEntry{
+						Dev: before.Dev, Ino: before.Ino,
 						SizeBytes: before.SizeBytes, ModUnixNano: before.ModUnixNano, Mode: before.Mode, ContentDigest: digest,
-						CompleteEventWindow: local.completeEventWindow, FirstEventUnixNano: local.firstEventUnixNano, LastEventUnixNano: local.lastEventUnixNano,
-						JSONL: local.jsonl, Counts: local.counts, Effective: local.effective,
+						CompleteEventWindow: true, FirstEventUnixNano: firstEventUnixNano, LastEventUnixNano: lastEventUnixNano,
+						JSONL: fullJSONL, Counts: fullCounts, Effective: fullEffective,
+						HourBuckets: sortedCLIAuditHourBuckets(bucketsByHour),
 					}
 					local.cache = &entry
 				}
@@ -1304,8 +1438,15 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 		}()
 	}
 	nextCache := cliAuditCache{SchemaVersion: cliAuditCacheSchemaVersion, Entries: map[string]cliAuditCacheEntry{}}
+	for key, entry := range cache.Entries {
+		if cliAuditCacheEntryRetained(key, entry, now) {
+			nextCache.Entries[key] = entry
+		}
+	}
+	currentKeys := make(map[string]struct{}, len(paths))
 	for range paths {
 		local := <-results
+		currentKeys[local.cacheKey] = struct{}{}
 		if local.cacheHit {
 			stats.Hits++
 			if local.incrementalHit {
@@ -1316,6 +1457,8 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 		}
 		if local.cache != nil {
 			nextCache.Entries[local.cacheKey] = *local.cache
+		} else {
+			delete(nextCache.Entries, local.cacheKey)
 		}
 		mergePressureAuditJSONL(&result, local.jsonl)
 		for key, count := range local.counts {
@@ -1325,7 +1468,7 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 			effective[key] += count
 		}
 	}
-	if err := writeCLIAuditCache(cachePath, nextCache); err != nil {
+	if err := writeBoundedCLIAuditCache(cachePath, nextCache, currentKeys); err != nil {
 		stats.WriteError = true
 	}
 	return result, counts, effective, stats
@@ -1365,12 +1508,92 @@ func writeCLIAuditCache(path string, cache cliAuditCache) error {
 	return atomicfile.WriteFile(path, append(body, '\n'), 0o600)
 }
 
+func writeBoundedCLIAuditCache(path string, cache cliAuditCache, keep map[string]struct{}) error {
+	err := writeCLIAuditCache(path, cache)
+	if err == nil {
+		return nil
+	}
+	// If retained historical entries push the cache past the 4 MiB ceiling,
+	// evict the oldest non-current entries first before failing closed.
+	type candidate struct {
+		key  string
+		sort int64
+	}
+	evictable := make([]candidate, 0, len(cache.Entries))
+	for key, entry := range cache.Entries {
+		if _, protected := keep[key]; protected {
+			continue
+		}
+		ts := entry.LastEventUnixNano
+		if day, ok := cliTelemetryShardDay(key); ok && ts == 0 {
+			ts = day.UnixNano()
+		}
+		evictable = append(evictable, candidate{key: key, sort: ts})
+	}
+	if len(evictable) == 0 {
+		return err
+	}
+	sort.Slice(evictable, func(i, j int) bool {
+		if evictable[i].sort != evictable[j].sort {
+			return evictable[i].sort < evictable[j].sort
+		}
+		return evictable[i].key < evictable[j].key
+	})
+	for _, item := range evictable {
+		delete(cache.Entries, item.key)
+		if body, marshalErr := json.Marshal(cache); marshalErr == nil && len(body) <= cliAuditCacheMaximumBytes {
+			return atomicfile.WriteFile(path, append(body, '\n'), 0o600)
+		}
+	}
+	return writeCLIAuditCache(path, cache)
+}
+
+func cliAuditCacheEntryRetained(key string, entry cliAuditCacheEntry, now time.Time) bool {
+	cutoff := now.UTC().Add(-cliAuditCacheRetention)
+	cutoffDay := time.Date(cutoff.Year(), cutoff.Month(), cutoff.Day(), 0, 0, 0, 0, time.UTC)
+	if day, ok := cliTelemetryShardDay(key); ok {
+		return !day.Before(cutoffDay)
+	}
+	if entry.LastEventUnixNano != 0 {
+		return entry.LastEventUnixNano >= cutoff.UnixNano()
+	}
+	return false
+}
+
 func auditFileSignatureAt(path string) (auditFileSignature, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return auditFileSignature{}, err
 	}
-	return auditFileSignature{SizeBytes: info.Size(), ModUnixNano: info.ModTime().UnixNano(), Mode: uint32(info.Mode())}, nil
+	dev, ino, hasDevIno := auditFileDevIno(info)
+	return auditFileSignature{
+		Dev:         dev,
+		Ino:         ino,
+		HasDevIno:   hasDevIno,
+		SizeBytes:   info.Size(),
+		ModUnixNano: info.ModTime().UnixNano(),
+		Mode:        uint32(info.Mode()),
+	}, nil
+}
+
+func cliAuditCacheEntryFileMatches(path string, entry cliAuditCacheEntry, now time.Time) bool {
+	signature, err := auditFileSignatureAt(path)
+	if err != nil || signature.SizeBytes != entry.SizeBytes || signature.ModUnixNano != entry.ModUnixNano || signature.Mode != entry.Mode {
+		return false
+	}
+	if signature.Mode&uint32(os.ModeSymlink) != 0 || !os.FileMode(signature.Mode).IsRegular() || os.FileMode(signature.Mode).Perm()&0o077 != 0 {
+		return false
+	}
+	if signature.HasDevIno {
+		if entry.Ino == 0 || signature.Dev != entry.Dev || signature.Ino != entry.Ino {
+			return false
+		}
+		if isImmutablePastDayCLIShard(path, now) && entry.ContentDigest != "" {
+			return true
+		}
+	}
+	digest, stable := digestStableAuditFile(path, signature)
+	return stable && digest == entry.ContentDigest
 }
 
 func cliAuditCacheEntryCurrent(path string, entry cliAuditCacheEntry, since, now time.Time) bool {
@@ -1382,12 +1605,200 @@ func cliAuditCacheEntryCurrent(path string, entry cliAuditCacheEntry, since, now
 		(entry.LastEventUnixNano != 0 && entry.LastEventUnixNano > now.Add(5*time.Minute).UnixNano()) {
 		return false
 	}
-	signature, err := auditFileSignatureAt(path)
-	if err != nil || signature.SizeBytes != entry.SizeBytes || signature.ModUnixNano != entry.ModUnixNano || signature.Mode != entry.Mode {
+	return cliAuditCacheEntryFileMatches(path, entry, now)
+}
+
+func evalCLIAuditEntryWindow(path string, entry cliAuditCacheEntry, sinceNS, untilNS int64) (pressureAuditJSONL, map[string]int, map[string]int, bool, bool) {
+	windowJSONL := pressureAuditJSONL{
+		Files:             entry.JSONL.Files,
+		Rows:              entry.JSONL.Rows,
+		ParseErrors:       entry.JSONL.ParseErrors,
+		InsecureFiles:     entry.JSONL.InsecureFiles,
+		ValidationClasses: map[string]int{},
+	}
+	windowCounts := map[string]int{}
+	windowEffective := map[string]int{}
+	partialRead := false
+	for _, b := range entry.HourBuckets {
+		if b.MaxUnixNano < sinceNS || b.MinUnixNano > untilNS {
+			continue
+		}
+		if b.MinUnixNano >= sinceNS && b.MaxUnixNano <= untilNS {
+			windowJSONL.ValidationErrors += b.ValidationErr
+			for cls, n := range b.ValidationCls {
+				windowJSONL.ValidationClasses[cls] += n
+			}
+			for k, n := range b.Counts {
+				windowCounts[k] += n
+			}
+			for k, n := range b.Effective {
+				windowEffective[k] += n
+			}
+			continue
+		}
+		if b.StartOffset < 0 || b.EndOffset < b.StartOffset || b.EndOffset > entry.SizeBytes {
+			return pressureAuditJSONL{}, nil, nil, false, false
+		}
+		partialRead = true
+		if !scanCLIAuditHourSlice(path, b.StartOffset, b.EndOffset, b.HourStartUnix, sinceNS, untilNS, &windowJSONL, windowCounts, windowEffective) {
+			return pressureAuditJSONL{}, nil, nil, false, false
+		}
+	}
+	return windowJSONL, windowCounts, windowEffective, partialRead, true
+}
+
+func scanCLIAuditHourSlice(path string, startOff, endOff, hourStartUnix, sinceNS, untilNS int64, windowJSONL *pressureAuditJSONL, windowCounts, windowEffective map[string]int) bool {
+	file, err := os.Open(path)
+	if err != nil {
 		return false
 	}
-	digest, stable := digestStableAuditFile(path, signature)
-	return stable && digest == entry.ContentDigest
+	defer file.Close()
+	if _, err := file.Seek(startOff, io.SeekStart); err != nil {
+		return false
+	}
+	reader := bufio.NewReaderSize(io.LimitReader(file, endOff-startOff), 64<<10)
+	for {
+		raw, err := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			line := bytes.TrimSpace(raw)
+			if len(line) > 0 {
+				var event telemetry.Event
+				if jsonErr := json.Unmarshal(line, &event); jsonErr == nil {
+					if at, tsErr := time.Parse(time.RFC3339Nano, event.TS); tsErr == nil {
+						if at.UTC().Truncate(cliAuditBucketDuration).Unix() == hourStartUnix {
+							ns := at.UnixNano()
+							if ns >= sinceNS && ns <= untilNS {
+								if violations := telemetry.ValidateEventPrivacy(event); len(violations) > 0 {
+									windowJSONL.ValidationErrors++
+									for _, violation := range violations {
+										windowJSONL.ValidationClasses[violation.Path+":"+violation.Kind]++
+									}
+								} else {
+									windowCounts[event.Event]++
+									if event.Event == "toolguard.decision" {
+										if decision, _ := event.Attrs["decision"].(string); decision != "" {
+											windowEffective[decision]++
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
+func cloneCLIAuditHourBucket(b cliAuditHourBucket) cliAuditHourBucket {
+	b.ValidationCls = cloneAuditCounts(b.ValidationCls)
+	b.Counts = cloneAuditCounts(b.Counts)
+	b.Effective = cloneAuditCounts(b.Effective)
+	return b
+}
+
+func sortedCLIAuditHourBuckets(buckets map[int64]*cliAuditHourBucket) []cliAuditHourBucket {
+	if len(buckets) == 0 {
+		return nil
+	}
+	out := make([]cliAuditHourBucket, 0, len(buckets))
+	for _, b := range buckets {
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].HourStartUnix < out[j].HourStartUnix
+	})
+	return out
+}
+
+func scanCLIAuditJSONLFile(path string, windowRes, fullRes *pressureAuditJSONL, record func([]byte, int64, int64) (bool, bool, bool)) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		windowRes.ParseErrors++
+		fullRes.ParseErrors++
+		return
+	}
+	windowRes.Files++
+	fullRes.Files++
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		windowRes.InsecureFiles++
+		fullRes.InsecureFiles++
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		windowRes.ParseErrors++
+		fullRes.ParseErrors++
+		return
+	}
+	defer file.Close()
+	scanCLIAuditJSONLReader(file, 0, windowRes, fullRes, record)
+}
+
+func scanCLIAuditJSONLFromOffset(path string, offset int64, windowRes, fullRes *pressureAuditJSONL, record func([]byte, int64, int64) (bool, bool, bool)) {
+	if offset < 0 {
+		return
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		windowRes.ParseErrors++
+		fullRes.ParseErrors++
+		return
+	}
+	defer file.Close()
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		windowRes.ParseErrors++
+		fullRes.ParseErrors++
+		return
+	}
+	scanCLIAuditJSONLReader(file, offset, windowRes, fullRes, record)
+}
+
+func scanCLIAuditJSONLReader(file io.Reader, startOffset int64, windowRes, fullRes *pressureAuditJSONL, record func([]byte, int64, int64) (bool, bool, bool)) {
+	reader := bufio.NewReaderSize(file, 64<<10)
+	offset := startOffset
+	for {
+		raw, err := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			lineStart := offset
+			offset += int64(len(raw))
+			line := bytes.TrimSpace(raw)
+			if len(line) > 0 {
+				windowRes.Rows++
+				fullRes.Rows++
+				parseErr, windowValErr, fullValErr := record(line, lineStart, offset)
+				if parseErr {
+					if json.Valid(line) {
+						windowRes.ValidationErrors++
+						fullRes.ValidationErrors++
+					} else {
+						windowRes.ParseErrors++
+						fullRes.ParseErrors++
+					}
+				} else {
+					if windowValErr {
+						windowRes.ValidationErrors++
+					}
+					if fullValErr {
+						fullRes.ValidationErrors++
+					}
+				}
+			}
+		}
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			windowRes.ParseErrors++
+			fullRes.ParseErrors++
+			return
+		}
+	}
 }
 
 func cliAuditCacheEntryAppendable(path string, entry cliAuditCacheEntry, current auditFileSignature, since, now time.Time) bool {
@@ -1395,8 +1806,9 @@ func cliAuditCacheEntryAppendable(path string, entry cliAuditCacheEntry, current
 	// cached event remains inside the moving window. Prefix verification keeps
 	// truncation, replacement, and in-place mutation fail closed; only the new
 	// suffix needs JSON decoding and privacy validation.
-	if !entry.CompleteEventWindow || entry.SizeBytes < 0 || current.SizeBytes < entry.SizeBytes ||
+	if !entry.CompleteEventWindow || entry.SizeBytes < 0 || current.SizeBytes <= entry.SizeBytes ||
 		current.Mode != entry.Mode || current.Mode&uint32(os.ModeSymlink) != 0 ||
+		(current.HasDevIno && (entry.Ino == 0 || current.Dev != entry.Dev || current.Ino != entry.Ino)) ||
 		(entry.FirstEventUnixNano != 0 && entry.FirstEventUnixNano < since.UnixNano()) ||
 		(entry.LastEventUnixNano != 0 && entry.LastEventUnixNano > now.Add(5*time.Minute).UnixNano()) {
 		return false
@@ -1435,7 +1847,12 @@ func digestAuditFilePrefix(path string, size int64) string {
 	return "sha256:" + hex.EncodeToString(digest.Sum(nil))
 }
 
+var onAuditFullDigest func(path string)
+
 func digestStableAuditFile(path string, expected auditFileSignature) (string, bool) {
+	if onAuditFullDigest != nil {
+		onAuditFullDigest(path)
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return "", false
@@ -1482,14 +1899,32 @@ func cloneAuditCounts(values map[string]int) map[string]int {
 	return cloned
 }
 
-func cliTelemetryPathInWindow(path string, since, now time.Time) bool {
+func cliTelemetryShardDay(path string) (time.Time, bool) {
 	base := filepath.Base(path)
 	stem := strings.TrimPrefix(base, "events-")
 	if stem == base || len(stem) < len("2006-01-02") {
-		return false
+		return time.Time{}, false
 	}
 	day, err := time.Parse("2006-01-02", stem[:len("2006-01-02")])
 	if err != nil {
+		return time.Time{}, false
+	}
+	return day, true
+}
+
+func isImmutablePastDayCLIShard(path string, now time.Time) bool {
+	day, ok := cliTelemetryShardDay(path)
+	if !ok {
+		return false
+	}
+	nowUTC := now.UTC()
+	nowDay := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	return day.Before(nowDay)
+}
+
+func cliTelemetryPathInWindow(path string, since, now time.Time) bool {
+	day, ok := cliTelemetryShardDay(path)
+	if !ok {
 		return false
 	}
 	sinceUTC, nowUTC := since.UTC(), now.UTC()
