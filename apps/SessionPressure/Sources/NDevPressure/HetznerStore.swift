@@ -140,6 +140,22 @@ final class HetznerStore: ObservableObject {
         jobLogFollowing = false
     }
 
+    /// Release large receipt, run, and log buffers when the main window closes
+    /// so long-running menu-bar-only idle sessions do not retain thousands of rows.
+    func trimTransientCaches() {
+        stop()
+        delegateRuns = []
+        delegateStats = DelegateStats()
+        ledgerSignature = nil
+        jobs = []
+        jobsSignature = nil
+        liveHosts = []
+        selectedJobID = nil
+        jobLog = nil
+        jobLogError = nil
+        jobLogFetchedAt = nil
+    }
+
     func refreshNow() async { await refresh(includeBox: true) }
 
     private func refresh(includeBox: Bool) async {

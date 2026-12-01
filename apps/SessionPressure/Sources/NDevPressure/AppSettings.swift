@@ -328,6 +328,7 @@ struct MenuBarDockSettingsSection: View {
         Section {
             Toggle("Show in menu bar", isOn: $showMenuBarExtra)
                 .help(PressureHelp.showMenuBarExtra)
+                .onChange(of: showMenuBarExtra) { _, _ in store.preferencesChanged(rebuildClient: false) }
             Picker("Dock badge", selection: $dockBadgeMode) {
                 ForEach(DockBadgeMode.allCases) { Text($0.displayName).tag($0.rawValue) }
             }

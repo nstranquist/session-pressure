@@ -322,4 +322,26 @@ struct HetznerStoreTests {
         store.stop()
     }
 
+    @Test("trimTransientCaches releases runs, jobs, live hosts, and open job logs")
+    func trimsTransientCaches() async throws {
+        let probe = RunnerProbe()
+        await probe.setLive(RunnerProbe.sampleLive)
+        let store = HetznerStore(inspect: { box, known, _, _, _ in try await probe.read(box, known: known) },
+                                 readLog: { id, _, _ in GateRunnerJobLog(id: id, kind: "receipt", log: "log text", bytes: 8) })
+        await store.refreshNow()
+        store.selectJob(try #require(store.jobs.first))
+        while store.jobLogLoading { await Task.yield() }
+        #expect(!store.delegateRuns.isEmpty)
+        #expect(!store.jobs.isEmpty)
+        #expect(!store.liveHosts.isEmpty)
+        #expect(store.jobLog != nil)
+
+        store.trimTransientCaches()
+        #expect(store.delegateRuns.isEmpty)
+        #expect(store.jobs.isEmpty)
+        #expect(store.liveHosts.isEmpty)
+        #expect(store.jobLog == nil)
+        #expect(store.selectedJobID == nil)
+    }
+
 }

@@ -216,4 +216,19 @@ struct RunnerCapacityStoreTests {
         #expect(RunnerCapacityStore.describe("runner_capacity_timeout").contains("timed out"))
         #expect(RunnerCapacityStore.describe("other_code") == "other_code")
     }
+
+    @Test("trimTransientCaches releases loaded capacity reports and host cache")
+    func trimsTransientCaches() async throws {
+        let probe = CapacityProbe(try RunnerCapacityContractTests.recorded())
+        let store = RunnerCapacityStore(fetch: { try await probe.read($0) })
+        await store.refresh()
+        #expect(store.report != nil)
+        #expect(!store.hosts.isEmpty)
+
+        store.trimTransientCaches()
+        #expect(store.report == nil)
+        #expect(store.hosts.isEmpty)
+        #expect(store.fetchedAt == nil)
+        #expect(!store.polling)
+    }
 }

@@ -176,6 +176,10 @@ public enum AppPreferences {
     /// API timeout bounds match `NDevPressureAPIClient` (1–30 s). Zero = unset.
     public static let apiTimeoutRange: ClosedRange<Int> = 1...30
 
+    public static func showMenuBarExtra(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: AppPreferenceKey.showMenuBarExtra) as? Bool ?? true
+    }
+
     public static func refreshProfile(_ defaults: UserDefaults = .standard) -> RefreshProfile {
         defaults.string(forKey: AppPreferenceKey.refreshProfile).flatMap(RefreshProfile.init(rawValue:)) ?? .default
     }

@@ -46,11 +46,19 @@ public enum PressureFormat {
         return duration(seconds: milliseconds / 1_000)
     }
 
-    public static func relative(_ date: Date?) -> String {
+    public static func relative(_ date: Date?, relativeTo now: Date = Date()) -> String {
         guard let date else { return "—" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        let dict = Thread.current.threadDictionary
+        let formatter: RelativeDateTimeFormatter
+        if let cached = dict["NDevPressure.RelativeDateTimeFormatter.abbreviated"] as? RelativeDateTimeFormatter {
+            formatter = cached
+        } else {
+            let f = RelativeDateTimeFormatter()
+            f.unitsStyle = .abbreviated
+            dict["NDevPressure.RelativeDateTimeFormatter.abbreviated"] = f
+            formatter = f
+        }
+        return formatter.localizedString(for: date, relativeTo: now)
     }
 
     public static func shortTime(_ date: Date?) -> String {

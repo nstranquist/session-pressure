@@ -53,8 +53,8 @@ struct ContentView: View {
             // that gauge and the dock badge frozen at whatever the pressure
             // happened to be when the window closed.
             windowVisible = false
-            hetzner.stop()
-            capacity.setPaneActive(false)
+            hetzner.trimTransientCaches()
+            capacity.trimTransientCaches()
             store.setWindowOpen(false)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
@@ -70,17 +70,19 @@ struct ContentView: View {
             Task { await hetzner.selectHost(request.host) }
             store.capacityFocusRequest = nil
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in
-            windowVisible = false
-            hetzner.stop()
-            capacity.setPaneActive(false)
-            store.setWindowVisible(false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in
-            windowVisible = true
-            store.setWindowVisible(true)
-            updateHetznerPolling()
-        }
+        .background(
+            MainWindowObserver { visible in
+                guard windowVisible != visible else { return }
+                windowVisible = visible
+                store.setWindowVisible(visible)
+                if !visible {
+                    hetzner.stop()
+                    capacity.setPaneActive(false)
+                } else {
+                    updateHetznerPolling()
+                }
+            }
+        )
     }
 
     private var sidebar: some View {
@@ -276,5 +278,91 @@ struct ContentView: View {
     private var summaryLine: String {
         let s = store.board.snapshot
         return "free \(s.freePercent)% · cpu \(Int(s.hostCPUPercent.rounded()))% · \(s.agentTreeCount) trees"
+    }
+}
+
+/// Observes miniaturize and occlusion changes for the hosting main NSWindow only,
+/// ignoring unrelated windows (such as Settings) and remaining a no-op inside
+/// windowless NSHostingView scene renders.
+private struct MainWindowObserver: NSViewRepresentable {
+    var onVisibilityChange: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onVisibilityChange: onVisibilityChange)
+    }
+
+    func makeNSView(context: Context) -> ObservingView {
+        let view = ObservingView()
+        view.onWindowChange = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ObservingView, context: Context) {
+        context.coordinator.onVisibilityChange = onVisibilityChange
+        context.coordinator.attach(to: nsView.window)
+    }
+
+    static func dismantleNSView(_ nsView: ObservingView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class ObservingView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var onVisibilityChange: (Bool) -> Void
+        private weak var observedWindow: NSWindow?
+        private var tokens: [NSObjectProtocol] = []
+
+        init(onVisibilityChange: @escaping (Bool) -> Void) {
+            self.onVisibilityChange = onVisibilityChange
+        }
+
+        func attach(to window: NSWindow?) {
+            guard window !== observedWindow else { return }
+            detach()
+            guard let window else { return }
+            observedWindow = window
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didChangeOcclusionStateNotification,
+            ]
+            for name in names {
+                let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let window else { return }
+                        self.report(window: window)
+                    }
+                }
+                tokens.append(token)
+            }
+            if window.isVisible {
+                report(window: window)
+            }
+        }
+
+        func detach() {
+            for token in tokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+            tokens.removeAll()
+            observedWindow = nil
+        }
+
+        private func report(window: NSWindow) {
+            let visible = !window.isMiniaturized && window.occlusionState.contains(.visible)
+            onVisibilityChange(visible)
+        }
     }
 }

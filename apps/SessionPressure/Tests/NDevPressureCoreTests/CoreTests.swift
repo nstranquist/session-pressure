@@ -888,7 +888,7 @@ struct CoreTests {
             timeoutSeconds: 2
         )
         #expect(result.code == 0)
-        #expect(result.stdout == "ok\n")
+        #expect(result.stdout == Data("ok\n".utf8))
 
         #expect(throws: NDevPressureClientError.self) {
             _ = try NDevPressureClient.capture(
@@ -899,5 +899,35 @@ struct CoreTests {
                 timeoutSeconds: 2
             )
         }
+    }
+
+    @Test("fast RFC 3339 date parsing matches ISO8601DateFormatter across zones, fractions, and leap days")
+    func parseISO8601FastPathAccuracy() throws {
+        let validCases = [
+            "1970-01-01T00:00:00Z",
+            "2024-02-29T23:59:59Z",
+            "2026-07-14T20:30:34.446213Z",
+            "2026-07-14T20:30:34.1Z",
+            "2026-07-14T20:30:34.123456789Z",
+            "2026-11-30T21:10:05-06:00",
+            "2026-11-30T21:10:05.500+05:30",
+            "2026-11-30T21:10:05-0500",
+        ]
+        let refFractional = ISO8601DateFormatter()
+        refFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let refBasic = ISO8601DateFormatter()
+        refBasic.formatOptions = [.withInternetDateTime]
+
+        for sample in validCases {
+            let parsed = try #require(PressureJSON.parseISO8601(sample), "failed to parse \(sample)")
+            if let expected = refFractional.date(from: sample) ?? refBasic.date(from: sample) {
+                #expect(abs(parsed.timeIntervalSince(expected)) < 0.001, "mismatch for \(sample)")
+            }
+        }
+        // Leap-year check and invalid calendar bounds must reject.
+        #expect(PressureJSON.parseISO8601("2026-02-29T12:00:00Z") == nil)
+        #expect(PressureJSON.parseISO8601("2026-13-01T12:00:00Z") == nil)
+        #expect(PressureJSON.parseISO8601("2026-04-31T12:00:00Z") == nil)
+        #expect(PressureJSON.parseISO8601("not-a-date") == nil)
     }
 }

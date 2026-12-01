@@ -893,28 +893,30 @@ public struct NDevPressureClient: Sendable {
             pairPressureArguments: pairPressureArguments,
             onOutputLine: onOutputLine
         )
-        if let maximumResponseBytes, result.stdout.utf8.count > maximumResponseBytes {
+        if let maximumResponseBytes, result.stdout.count > maximumResponseBytes {
             throw NDevPressureClientError.responseTooLarge(limit: maximumResponseBytes)
         }
         if result.code != 0 && !acceptNonZero {
             // Some pressure verbs still emit useful JSON on failure — try decode first.
-            if let data = result.stdout.data(using: .utf8), !data.isEmpty,
-               let decoded = try? PressureJSON.decode(type, from: data) {
+            if !result.stdout.isEmpty,
+               let decoded = try? PressureJSON.decode(type, from: result.stdout) {
                 return decoded
             }
-            throw NDevPressureClientError.nonZeroExit(code: result.code, stderr: result.stderr, stdout: result.stdout)
+            let stdoutText = String(decoding: result.stdout, as: UTF8.self)
+            throw NDevPressureClientError.nonZeroExit(code: result.code, stderr: result.stderr, stdout: stdoutText)
         }
-        guard let data = result.stdout.data(using: .utf8), !data.isEmpty else {
+        guard !result.stdout.isEmpty else {
             if acceptNonZero, result.code != 0 {
-                throw NDevPressureClientError.nonZeroExit(code: result.code, stderr: result.stderr, stdout: result.stdout)
+                throw NDevPressureClientError.nonZeroExit(code: result.code, stderr: result.stderr, stdout: "")
             }
             throw NDevPressureClientError.emptyResponse
         }
         do {
-            return try PressureJSON.decode(type, from: data)
+            return try PressureJSON.decode(type, from: result.stdout)
         } catch {
             if result.code != 0 {
-                throw NDevPressureClientError.nonZeroExit(code: result.code, stderr: result.stderr, stdout: result.stdout)
+                let stdoutText = String(decoding: result.stdout, as: UTF8.self)
+                throw NDevPressureClientError.nonZeroExit(code: result.code, stderr: result.stderr, stdout: stdoutText)
             }
             throw NDevPressureClientError.malformedJSON(String(describing: error))
         }
@@ -940,7 +942,7 @@ public struct NDevPressureClient: Sendable {
         binaryPath: String? = nil,
         pairPressureArguments: Bool = true,
         onOutputLine: (@Sendable (String) -> Void)? = nil
-    ) async throws -> (code: Int32, stdout: String, stderr: String) {
+    ) async throws -> (code: Int32, stdout: Data, stderr: String) {
         let binaryPath = binaryPath ?? self.binaryPath
         let environment = self.environment
         let arguments = pairPressureArguments ? Self.pairedCLIArguments(arguments) : arguments
@@ -972,7 +974,7 @@ public struct NDevPressureClient: Sendable {
         maxBytes: Int,
         timeoutSeconds: Double,
         onOutputLine: (@Sendable (String) -> Void)? = nil
-    ) throws -> (code: Int32, stdout: String, stderr: String) {
+    ) throws -> (code: Int32, stdout: Data, stderr: String) {
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         let stdoutBuffer = BoundedCaptureBuffer(limit: maxBytes)
@@ -999,10 +1001,11 @@ public struct NDevPressureClient: Sendable {
         try? stdoutPipe.fileHandleForWriting.close()
         try? stderrPipe.fileHandleForWriting.close()
         let drains = DispatchGroup()
-        let lineSplitter = LineSplitter(onLine: onOutputLine)
-        Self.drain(stdoutPipe.fileHandleForReading, into: stdoutBuffer, group: drains, onChunk: { chunk in
-            lineSplitter.ingest(chunk)
-        })
+        let lineSplitter = onOutputLine.map { LineSplitter(onLine: $0) }
+        let onChunk: (@Sendable (Data) -> Void)? = lineSplitter.map { splitter in
+            { @Sendable chunk in splitter.ingest(chunk) }
+        }
+        Self.drain(stdoutPipe.fileHandleForReading, into: stdoutBuffer, group: drains, onChunk: onChunk)
         Self.drain(stderrPipe.fileHandleForReading, into: stderrBuffer, group: drains)
 
         if completed.wait(timeout: .now() + timeoutSeconds) == .timedOut {
@@ -1028,12 +1031,11 @@ public struct NDevPressureClient: Sendable {
         if stdoutResult.overflowed {
             throw NDevPressureClientError.responseTooLarge(limit: maxBytes)
         }
-        let stdout = String(decoding: stdoutResult.data, as: UTF8.self)
         var stderr = String(decoding: stderrResult.data, as: UTF8.self)
         if stderrResult.overflowed {
             stderr += "\n[stderr truncated by NDev Pressure]"
         }
-        return (process.terminationStatus, stdout, stderr)
+        return (process.terminationStatus, stdoutResult.data, stderr)
     }
 
     private static func drain(

@@ -299,6 +299,8 @@ final class PressureStore: ObservableObject {
     private var isWorkPlacementRefreshing = false
     @Published var workHeadroom: WorkMemoryHeadroom?
     @Published var workHeadroomError: String?
+    private var workHeadroomLoadedAt: Date?
+    private var workFocusRefreshInFlight = false
     @Published var browserControl: BrowserControlStatus?
     @Published var browserControlError: String?
     @Published var isBrowserControlUpdating = false
@@ -555,6 +557,12 @@ final class PressureStore: ObservableObject {
     private func trimTransientWindowCaches() {
         workDetailEvents = []
         workInspect = nil
+        workPlacement = nil
+        workPlacementLoadedAt = nil
+        workHeadroom = nil
+        workHeadroomLoadedAt = nil
+        browserControl = nil
+        browserControlLoadedAt = nil
         diskWriteHistory = []
         diskWriters = []
         storageProviders = []
@@ -563,6 +571,17 @@ final class PressureStore: ObservableObject {
         storagePreview = nil
         navigationHistory.removeAll()
     }
+
+    /// True while a closed-window app still has a visible surface (menu-bar
+    /// extra, Dock badge) or pressure-level alert gate that needs periodic reads.
+    var needsBackgroundBoardPoll: Bool {
+        AppPreferences.showMenuBarExtra()
+            || AppPreferences.dockBadgeMode() != .off
+            || AppPreferences.alertThreshold() != .off
+    }
+
+    /// True while the background board poller has a scheduled task.
+    var boardPollActive: Bool { pollTask != nil }
 
     /// Cadence for the whole-board poll. Windowed use follows the pressure
     /// ladder; menu-bar-only use backs off hard.
@@ -644,6 +663,10 @@ final class PressureStore: ObservableObject {
     func schedulePoll(immediate: Bool) {
         pollTask?.cancel()
         generation += 1
+        if !windowOpen && !needsBackgroundBoardPoll {
+            pollTask = nil
+            return
+        }
         let gen = generation
         pollTask = Task { [weak self] in
             guard let self else { return }
@@ -764,7 +787,27 @@ final class PressureStore: ObservableObject {
                 Task { await refresh(live: nextLive, light: nextLight, presentProgress: nextProgress) }
             }
         }
+        await refreshBoardBody(client: client, live: live, light: light, presentProgress: presentProgress)
+    }
 
+    /// True when the active pane needs a full status snapshot (trees/coverage)
+    /// rather than a compact status refresh. On a calm host with zero agent trees,
+    /// an empty `topAgentTrees` list is expected and must not force `--full` on
+    /// every poll.
+    func shouldRequestFullStatus(now: Date = Date()) -> Bool {
+        let wantsFull = selectedSection == .overview || selectedSection == .trees || selectedSection == .monitor
+        guard wantsFull else { return false }
+        let lastFullAge = lastFullStatusRefresh.map { now.timeIntervalSince($0) } ?? .infinity
+        let missingTrees = board.snapshot.agentTreeCount > 0 && board.snapshot.topAgentTrees.isEmpty
+        return lastFullAge > Self.fullStatusMaxAge || missingTrees || board.coverage == nil
+    }
+
+    /// Marks the full status timestamp (used by refresh and tests).
+    func markFullStatusRefreshed(at date: Date = Date()) {
+        lastFullStatusRefresh = date
+    }
+
+    private func refreshBoardBody(client: NDevPressureClient, live: Bool, light: Bool, presentProgress: Bool) async {
         do {
             // Light path: host status, work, and admission in a single process.
             if light {
@@ -782,7 +825,7 @@ final class PressureStore: ObservableObject {
             } else {
                 let wantsFull = selectedSection == .overview || selectedSection == .trees || selectedSection == .monitor
                 let lastFullAge = lastFullStatusRefresh.map { Date().timeIntervalSince($0) } ?? .infinity
-                let needsFull = wantsFull && (lastFullAge > Self.fullStatusMaxAge || board.snapshot.topAgentTrees.isEmpty || board.coverage == nil)
+                let needsFull = shouldRequestFullStatus()
                 board = try await client.refreshBoard(
                     live: live,
                     includeIdle: selectedSection == .storage && storageTab == .idle,
@@ -805,7 +848,11 @@ final class PressureStore: ObservableObject {
             await refreshAdvisorBrief(force: false)
             updateDockBadge()
             alerts.observe(level: board.level, detail: alertDetail)
-            if selectedSection == .diskWrites {
+            // Automatic background board ticks let diskFocusTask own live I/O
+            // sampling so the Disk Writes pane never runs two live samples per
+            // 30s cadence. Manual refresh, live sample, or empty initial state
+            // still refresh immediately.
+            if selectedSection == .diskWrites, presentProgress || live || diskWriteSummary == nil {
                 await refreshDiskWrites(live: true, includeHistory: diskWriteHistory.isEmpty)
             }
         } catch {
@@ -814,38 +861,114 @@ final class PressureStore: ObservableObject {
     }
 
     /// Silent work-status poll for the Work Queue focus path (no full-board isRefreshing).
-    func refreshWorkFocus() async {
-        guard let client, !isWorkFocusRefreshing else { return }
-        isWorkFocusRefreshing = true
-        defer { isWorkFocusRefreshing = false }
-        do {
-            let workEnv = try await client.workStatus()
+    /// Runs due work reads concurrently and applies changed values in one MainActor turn.
+    func refreshWorkFocus(presentProgress: Bool = false) async {
+        guard let client, !workFocusRefreshInFlight else { return }
+        workFocusRefreshInFlight = true
+        if presentProgress { isWorkFocusRefreshing = true }
+        defer {
+            workFocusRefreshInFlight = false
+            if isWorkFocusRefreshing { isWorkFocusRefreshing = false }
+        }
+
+        let now = Date()
+        let headroomInterval = refreshProfile.scaled(9)
+        let wantsHeadroom = board.work?.isResourceAdmission != false
+            && (workHeadroom == nil || workHeadroomLoadedAt.map { now.timeIntervalSince($0) >= headroomInterval } ?? true)
+        let browserInterval = refreshProfile.scaled(10)
+        let wantsBrowser = browserControlLoadedAt.map { now.timeIntervalSince($0) >= browserInterval } ?? true
+        let placementInterval: TimeInterval = workPlacement?.activeStall != nil ? 5 : 30
+        let wantsPlacement = !isWorkPlacementRefreshing
+            && (workPlacementLoadedAt.map { now.timeIntervalSince($0) >= placementInterval } ?? true)
+        if wantsPlacement { isWorkPlacementRefreshing = true }
+        defer { if wantsPlacement { isWorkPlacementRefreshing = false } }
+
+        let workTask = Task<Result<WorkEnvelope, Error>, Never> {
+            do { return .success(try await client.workStatus()) } catch { return .failure(error) }
+        }
+        let headroomTask: Task<Result<WorkHeadroomEnvelope, Error>, Never>? = wantsHeadroom ? Task {
+            do { return .success(try await client.workHeadroom()) } catch { return .failure(error) }
+        } : nil
+        let browserTask: Task<Result<BrowserControlEnvelope, Error>, Never>? = wantsBrowser ? Task {
+            do { return .success(try await client.browserControl("status")) } catch { return .failure(error) }
+        } : nil
+        let placementTask: Task<Result<WorkPlacementEnvelope, Error>, Never>? = wantsPlacement ? Task {
+            do { return .success(try await client.workPlacement()) } catch { return .failure(error) }
+        } : nil
+
+        let workResult = await workTask.value
+        let headroomResult = await headroomTask?.value
+        let browserResult = await browserTask?.value
+        let placementResult = await placementTask?.value
+
+        let appliedAt = Date()
+        switch workResult {
+        case .success(let workEnv):
             var next = board
             next.work = workEnv.work
-            next.sectionRefreshedAt["work"] = Date()
+            next.sectionRefreshedAt["work"] = appliedAt
             next.sectionErrors.removeValue(forKey: "work")
-            next.refreshedAt = Date()
+            next.refreshedAt = appliedAt
             next.binaryPath = client.binaryPath
             board = next
             refreshWorkSelectionFromBoard()
             updateDockBadge()
-        } catch {
-            board.sectionErrors["work"] = error.localizedDescription
-            lastError = error.localizedDescription
+        case .failure(let error):
+            let msg = error.localizedDescription
+            if board.sectionErrors["work"] != msg { board.sectionErrors["work"] = msg }
+            if lastError != msg { lastError = msg }
         }
-        await refreshWorkHeadroom()
-        await refreshBrowserControl(force: false)
-        await refreshWorkPlacement(force: false)
+
+        if let headroomResult {
+            switch headroomResult {
+            case .success(let env):
+                if workHeadroom != env.headroom { workHeadroom = env.headroom }
+                if workHeadroomError != nil { workHeadroomError = nil }
+            case .failure(let error):
+                let msg = error.localizedDescription
+                if workHeadroomError != msg { workHeadroomError = msg }
+            }
+            workHeadroomLoadedAt = appliedAt
+        } else if board.work?.isResourceAdmission == true, workHeadroom == nil {
+            await refreshWorkHeadroom()
+        }
+
+        if let browserResult {
+            switch browserResult {
+            case .success(let env):
+                if browserControl != env.browser { browserControl = env.browser }
+                if browserControlError != nil { browserControlError = nil }
+            case .failure(let error):
+                let msg = error.localizedDescription
+                if browserControlError != msg { browserControlError = msg }
+            }
+            browserControlLoadedAt = appliedAt
+        }
+
+        if let placementResult {
+            switch placementResult {
+            case .success(let env):
+                if workPlacement != env.placement { workPlacement = env.placement }
+                if workPlacementError != nil { workPlacementError = nil }
+            case .failure(let error):
+                let msg = error.localizedDescription
+                if workPlacementError != msg { workPlacementError = msg }
+            }
+            workPlacementLoadedAt = appliedAt
+        }
     }
 
     func refreshWorkHeadroom() async {
         guard let client else { return }
         do {
-            workHeadroom = try await client.workHeadroom().headroom
-            workHeadroomError = nil
+            let next = try await client.workHeadroom().headroom
+            if workHeadroom != next { workHeadroom = next }
+            if workHeadroomError != nil { workHeadroomError = nil }
         } catch {
-            workHeadroomError = error.localizedDescription
+            let msg = error.localizedDescription
+            if workHeadroomError != msg { workHeadroomError = msg }
         }
+        workHeadroomLoadedAt = Date()
     }
 
     func refreshBrowserControl(force: Bool) async {
@@ -853,10 +976,12 @@ final class PressureStore: ObservableObject {
         let interval = refreshProfile.scaled(10)
         if !force, let loaded = browserControlLoadedAt, Date().timeIntervalSince(loaded) < interval { return }
         do {
-            browserControl = try await client.browserControl("status").browser
-            browserControlError = nil
+            let next = try await client.browserControl("status").browser
+            if browserControl != next { browserControl = next }
+            if browserControlError != nil { browserControlError = nil }
         } catch {
-            browserControlError = error.localizedDescription
+            let msg = error.localizedDescription
+            if browserControlError != msg { browserControlError = msg }
         }
         browserControlLoadedAt = Date()
     }
@@ -883,10 +1008,12 @@ final class PressureStore: ObservableObject {
         isWorkPlacementRefreshing = true
         defer { isWorkPlacementRefreshing = false }
         do {
-            workPlacement = try await client.workPlacement().placement
-            workPlacementError = nil
+            let next = try await client.workPlacement().placement
+            if workPlacement != next { workPlacement = next }
+            if workPlacementError != nil { workPlacementError = nil }
         } catch {
-            workPlacementError = error.localizedDescription
+            let msg = error.localizedDescription
+            if workPlacementError != msg { workPlacementError = msg }
         }
         workPlacementLoadedAt = Date()
     }
@@ -1520,12 +1647,16 @@ final class PressureStore: ObservableObject {
         }
         if app.dockTile.badgeLabel != nextBadge { app.dockTile.badgeLabel = nextBadge }
     }
-    private static func chicagoDay(_ date: Date) -> String {
+    private static let chicagoDayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "America/Chicago")
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private static func chicagoDay(_ date: Date) -> String {
+        chicagoDayFormatter.string(from: date)
     }
 }

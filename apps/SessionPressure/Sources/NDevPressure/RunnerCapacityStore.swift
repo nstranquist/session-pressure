@@ -118,6 +118,20 @@ final class RunnerCapacityStore: ObservableObject {
         loopTask = nil
     }
 
+    /// Release cached bucket series and per-host snapshots when the main window
+    /// closes; returning re-hydrates fresh data from the CLI.
+    func trimTransientCaches() {
+        paneActive = false
+        cardVisible = false
+        pendingRefresh = false
+        stop()
+        report = nil
+        hosts = []
+        lastGood = [:]
+        fetchedAt = nil
+        error = nil
+    }
+
     private func isDue(_ cadence: Duration) -> Bool {
         guard let fetchedAt, report?.window == window.rawValue else { return true }
         return now().timeIntervalSince(fetchedAt) >= Self.seconds(cadence) - 1

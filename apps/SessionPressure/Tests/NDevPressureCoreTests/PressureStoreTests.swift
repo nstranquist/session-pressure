@@ -614,6 +614,58 @@ struct PressureStoreTests {
         #expect(NDevPressureClient.indicatesMissingBoardVerb(.binaryNotFound) == false)
     }
 
+    @Test("calm host with zero agent trees does not force full status on every poll")
+    func calmHostStaysCompactBetweenFullRefreshes() throws {
+        let store = PressureStore()
+        let now = Date(timeIntervalSince1970: 10_000)
+        store.selectedSection = .overview
+        store.board.coverage = try PressureJSON.decode(
+            CoverageReport.self,
+            from: Data(#"{"status":"ready","surfaces":[],"limitations":[]}"#.utf8)
+        )
+        store.board.snapshot.agentTreeCount = 0
+        store.board.snapshot.topAgentTrees = []
+        store.markFullStatusRefreshed(at: now)
+
+        // Fresh full read on a calm host stays compact.
+        #expect(store.shouldRequestFullStatus(now: now.addingTimeInterval(30)) == false)
+        // If agent trees appear in a compact summary, hydrate full trees immediately.
+        store.board.snapshot.agentTreeCount = 2
+        #expect(store.shouldRequestFullStatus(now: now.addingTimeInterval(30)) == true)
+        // Once past the 90s fullStatusMaxAge, hydrate full again even when calm.
+        store.board.snapshot.agentTreeCount = 0
+        #expect(store.shouldRequestFullStatus(now: now.addingTimeInterval(95)) == true)
+        // Non-full panes never force full status.
+        store.selectedSection = .work
+        #expect(store.shouldRequestFullStatus(now: now.addingTimeInterval(200)) == false)
+        store.stop()
+    }
+
+    @Test("closed window pauses background board polling when menu bar, dock badge, and alerts are all off")
+    func closedWindowSuspendsHiddenPollWhenNothingNeedsIt() {
+        let defaults = UserDefaults.standard
+        let oldMenu = defaults.object(forKey: AppPreferenceKey.showMenuBarExtra)
+        let oldDock = defaults.object(forKey: AppPreferenceKey.dockBadgeMode)
+        let oldAlert = defaults.object(forKey: AppPreferenceKey.alertThreshold)
+        defer {
+            if let oldMenu { defaults.set(oldMenu, forKey: AppPreferenceKey.showMenuBarExtra) } else { defaults.removeObject(forKey: AppPreferenceKey.showMenuBarExtra) }
+            if let oldDock { defaults.set(oldDock, forKey: AppPreferenceKey.dockBadgeMode) } else { defaults.removeObject(forKey: AppPreferenceKey.dockBadgeMode) }
+            if let oldAlert { defaults.set(oldAlert, forKey: AppPreferenceKey.alertThreshold) } else { defaults.removeObject(forKey: AppPreferenceKey.alertThreshold) }
+        }
+        defaults.set(false, forKey: AppPreferenceKey.showMenuBarExtra)
+        defaults.set(DockBadgeMode.off.rawValue, forKey: AppPreferenceKey.dockBadgeMode)
+        defaults.set(AlertThreshold.off.rawValue, forKey: AppPreferenceKey.alertThreshold)
+
+        let store = PressureStore()
+        store.setWindowOpen(false)
+        #expect(store.needsBackgroundBoardPoll == false)
+        #expect(store.boardPollActive == false)
+
+        store.setWindowOpen(true)
+        #expect(store.boardPollActive == true)
+        store.stop()
+    }
+
     private func decodeWork(_ json: String) throws -> WorkEnvelope {
         try PressureJSON.decode(WorkEnvelope.self, from: Data(json.utf8))
     }

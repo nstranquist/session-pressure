@@ -4,7 +4,7 @@ public struct BrowserControlEnvelope: Decodable, Sendable {
     public let browser: BrowserControlStatus
 }
 
-public struct BrowserControlStatus: Decodable, Sendable {
+public struct BrowserControlStatus: Decodable, Sendable, Hashable {
     public let mode: String
     public let blocked: Bool
     public let reason: String

@@ -908,18 +908,21 @@ struct WorkDetailDrawer: View {
         }
     }
 
+    private static let utcDayFormatter: DateFormatter = {
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.timeZone = TimeZone(identifier: "UTC")
+        day.dateFormat = "yyyyMMdd"
+        return day
+    }()
+
     /// Name the ledger files the loaded events actually came from. Deriving this
     /// from `Date()` confidently pointed at today's file for an operation whose
     /// events were written yesterday — the 48h window spans two files.
     private var workEventsPathHint: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let directory = "\(home)/.nicos-dev/session-pressure"
-        let day = DateFormatter()
-        day.locale = Locale(identifier: "en_US_POSIX")
-        day.timeZone = TimeZone(identifier: "UTC")
-        day.dateFormat = "yyyyMMdd"
-
-        let days = Set(store.workDetailEvents.compactMap { $0.timestamp }.map { day.string(from: $0) })
+        let days = Set(store.workDetailEvents.compactMap { $0.timestamp }.map { Self.utcDayFormatter.string(from: $0) })
         guard !days.isEmpty else {
             // Nothing loaded: describe the pattern rather than assert a file.
             return "\(directory)/work-events-YYYYMMDD.jsonl"
