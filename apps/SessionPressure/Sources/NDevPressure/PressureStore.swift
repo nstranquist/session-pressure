@@ -895,11 +895,26 @@ final class PressureStore: ObservableObject {
         let placementTask: Task<Result<WorkPlacementEnvelope, Error>, Never>? = wantsPlacement ? Task {
             do { return .success(try await client.workPlacement()) } catch { return .failure(error) }
         } : nil
+        defer {
+            workTask.cancel()
+            headroomTask?.cancel()
+            browserTask?.cancel()
+            placementTask?.cancel()
+        }
 
-        let workResult = await workTask.value
-        let headroomResult = await headroomTask?.value
-        let browserResult = await browserTask?.value
-        let placementResult = await placementTask?.value
+        let (workResult, headroomResult, browserResult, placementResult) = await withTaskCancellationHandler {
+            let work = await workTask.value
+            let headroom = await headroomTask?.value
+            let browser = await browserTask?.value
+            let placement = await placementTask?.value
+            return (work, headroom, browser, placement)
+        } onCancel: {
+            workTask.cancel()
+            headroomTask?.cancel()
+            browserTask?.cancel()
+            placementTask?.cancel()
+        }
+        guard !Task.isCancelled else { return }
 
         let appliedAt = Date()
         switch workResult {

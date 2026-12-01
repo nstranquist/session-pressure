@@ -45,12 +45,15 @@ pub struct PressureApp {
     last_error: Option<String>,
     status: Option<String>,
     busy: bool,
+    pending_refresh: Option<(bool, bool)>,
     work_focus_busy: bool,
     window_active: bool,
     last_full_status_at: Option<Instant>,
     last_headroom_at: Option<Instant>,
     last_placement_at: Option<Instant>,
     _activation_sub: Subscription,
+    _board_loop_task: Option<Task<()>>,
+    _work_loop_task: Option<Task<()>>,
     work_selection: Option<WorkSelection>,
     inspect: Option<WorkInspectReport>,
     events: Vec<WorkLifecycleEvent>,
@@ -72,10 +75,10 @@ impl PressureApp {
                 return;
             }
             this.window_active = active;
+            this.restart_board_loop(cx);
+            this.restart_work_loop(cx);
             if active {
-                if !this.busy {
-                    this.kick_refresh_with_options(false, false, cx);
-                }
+                this.kick_refresh_with_options(false, false, cx);
                 if this.section == Section::Work {
                     this.kick_work_focus(cx);
                 }
@@ -92,12 +95,15 @@ impl PressureApp {
             last_error: None,
             status: None,
             busy: false,
+            pending_refresh: None,
             work_focus_busy: false,
             window_active,
             last_full_status_at: None,
             last_headroom_at: None,
             last_placement_at: None,
             _activation_sub: activation_sub,
+            _board_loop_task: None,
+            _work_loop_task: None,
             work_selection: None,
             inspect: None,
             events: Vec::new(),
@@ -110,10 +116,16 @@ impl PressureApp {
         };
         app.kick_refresh_with_options(false, true, cx);
         window.focus(&app.focus, cx);
+        app.restart_board_loop(cx);
+        app.restart_work_loop(cx);
+        app
+    }
 
-        // Adaptive board polling loop: mirrors the Swift client's pressure
-        // ladder while active and backs off to 60s compact reads when inactive.
-        cx.spawn(async move |this, cx| {
+    /// Adaptive board polling loop: mirrors the Swift client's pressure ladder
+    /// while active and backs off to 60s compact reads when inactive. Replacing
+    /// the stored Task cancels any stale long sleep on window reactivation.
+    fn restart_board_loop(&mut self, cx: &mut Context<Self>) {
+        self._board_loop_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let wait = this
                     .read_with(cx, |this, _| {
@@ -130,12 +142,14 @@ impl PressureApp {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
+    }
 
-        // Work Queue focus loop: only spawns work CLI reads while Section::Work
-        // is selected and the window is active, with an in-flight guard.
-        cx.spawn(async move |this, cx| {
+    /// Work Queue focus loop: only spawns work CLI reads while Section::Work is
+    /// selected and the window is active, with an in-flight guard. Replaced on
+    /// section/activation change so entering Work never waits out a 45s sleep.
+    fn restart_work_loop(&mut self, cx: &mut Context<Self>) {
+        self._work_loop_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let wait = this
                     .read_with(cx, |this, _| {
@@ -158,9 +172,7 @@ impl PressureApp {
                     break;
                 }
             }
-        })
-        .detach();
-        app
+        }));
     }
 
     fn kick_refresh(&mut self, live: bool, cx: &mut Context<Self>) {
@@ -174,6 +186,12 @@ impl PressureApp {
             return;
         };
         if self.busy {
+            // Coalesce requests arriving mid-read (pane switch or manual LiveSample)
+            // so the active pane never waits a full 30s tick to hydrate.
+            self.pending_refresh = Some(match self.pending_refresh {
+                Some((prev_live, prev_progress)) => (prev_live || live, prev_progress || present_progress),
+                None => (live, present_progress),
+            });
             return;
         }
         self.busy = true;
@@ -238,6 +256,9 @@ impl PressureApp {
                     }
                 }
                 cx.notify();
+                if let Some((next_live, next_progress)) = this.pending_refresh.take() {
+                    this.kick_refresh_with_options(next_live, next_progress, cx);
+                }
             });
         })
         .detach();
@@ -334,6 +355,7 @@ impl PressureApp {
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.palette_open = false;
+        self.restart_work_loop(cx);
         if section == Section::Work {
             self.kick_work_focus(cx);
         }
