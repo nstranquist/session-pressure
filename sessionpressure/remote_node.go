@@ -398,8 +398,14 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 	finishStage := func() { timingMS[stage] += time.Since(stageStarted).Milliseconds() }
 	nextStage := func(name string) { finishStage(); stage, stageStarted = name, time.Now() }
 	uploadMode, uploadFiles, uploadBytes := "", 0, int64(0)
+	var failureStage string
+	cleanupSafe := false
 	defer func() {
 		finishStage()
+		outcomeStage := failureStage
+		if outcomeStage == "" {
+			outcomeStage = stage
+		}
 		event := map[string]any{
 			"event": "remote_work_finished", "duration_ms": time.Since(started).Milliseconds(), "timing_ms": timingMS,
 			"source_bytes": sourceBytes, "operation": "node", "tool_family": ToolFamilyNode, "profile": remoteNodeProfile,
@@ -408,6 +414,7 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 			"source_upload_mode": uploadMode, "source_files_sent": uploadFiles, "source_bytes_sent": uploadBytes,
 			"placement_key": plan.placementKey, "placement_family_key": plan.familyKey,
 		}
+		applyRemoteWorkOutcome(event, classifyRemoteWorkOutcome(exitCode, resultErr, outcomeStage, cleanupSafe))
 		for name, ms := range timingMS {
 			event[name] = ms
 		}
@@ -461,8 +468,10 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 		}
 		uploadMode, uploadBytes = remoteUploadFull, sourceBytes
 	}
-	cleanupSafe := false
 	defer func() {
+		if resultErr != nil || exitCode != 0 {
+			failureStage = stage
+		}
 		nextStage("cleanup_ms")
 		if !cleanupSafe {
 			fmt.Fprintf(streams.Stderr, "session-pressure: retained remote inputs at %s; request key pressure-%s (completion not confirmed)\n", remote, job)

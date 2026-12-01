@@ -3,6 +3,8 @@
 package telemetry
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -71,7 +74,15 @@ type writerState struct {
 	StartedAt        time.Time `json:"started_at"`
 	Buckets          []bucket  `json:"buckets"`
 	MaintenanceError bool      `json:"maintenance_error,omitempty"`
+	JournalDev       uint64    `json:"journal_dev,omitempty"`
+	JournalIno       uint64    `json:"journal_ino,omitempty"`
+	JournalOffset    int64     `json:"journal_offset,omitempty"`
 }
+
+const (
+	journalCompactBytes int64 = 8 << 10
+	journalLockTimeout        = 500 * time.Millisecond
+)
 
 func DefaultSourceTelemetryPathAt(source string, at time.Time) string {
 	if at.IsZero() {
@@ -211,52 +222,20 @@ func RecordCommandResult(action string, started time.Time, exit int, gateNotSati
 	shard := fmt.Sprintf("-s%02d", (uint64(os.Getpid())+writerSequence.Add(1)-1)%64)
 	path := strings.TrimSuffix(DefaultSourceTelemetryPathAt(ProductSourceID, now), ".jsonl") + shard + ".jsonl"
 	health := filepath.Join(dir, ".writer-health"+shard+".json")
+	logPath := filepath.Join(dir, ".writer-health"+shard+".log")
 	begin := time.Now()
-	release, err := filelock.AcquireContext(context.Background(), health, 500*time.Millisecond)
+	journal, jfi, logCreated, err := openShardJournalShared(logPath, true, journalLockTimeout)
 	if err != nil {
 		// No attempt authority was acquired. Persist a bounded fault marker so
 		// readers report unknown coverage rather than a false zero-loss result.
 		faultErr := writeAuthorityFault(health, now)
 		return errors.Join(err, faultErr)
 	}
-	defer release()
-	state := writerState{SchemaVersion: 1, StartedAt: now}
-	if raw, err := readBounded(health, 4<<20); err == nil {
-		if err = json.Unmarshal(raw, &state); err != nil || !validWriterState(state) {
-			return fmt.Errorf("invalid writer authority")
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	hour := now.Truncate(time.Hour)
-	latencyCutoff := hour.Add(-48 * time.Hour)
-	retained := state.Buckets[:0]
-	for _, b := range state.Buckets {
-		if !b.Hour.Before(hour.Add(-35 * 24 * time.Hour)) {
-			// Retain Attempted/Written/Failed counts across the full 35-day window,
-			// but drop per-call latency samples older than 48h so shard JSON files
-			// stay compact on every marshal/unmarshal cycle.
-			if b.Hour.Before(latencyCutoff) {
-				b.LatencyUS = nil
-			}
-			retained = append(retained, b)
-		}
-	}
-	state.Buckets = retained
-	index := -1
-	for i, b := range state.Buckets {
-		if b.Hour.Equal(hour) {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		state.Buckets = append(state.Buckets, bucket{Hour: hour})
-		index = len(state.Buckets) - 1
-	}
-	b := &state.Buckets[index]
-	b.Attempted++
-	if err = writeState(health, state); err != nil {
+	nowUnix := now.Unix()
+	var attemptBuf [32]byte
+	attemptLine := append(strconv.AppendInt(append(attemptBuf[:0], 'a', ' '), nowUnix, 10), '\n')
+	if _, err = journal.Write(attemptLine); err != nil {
+		_ = journal.Close()
 		return err
 	}
 	raw, _ := json.Marshal(e)
@@ -274,43 +253,390 @@ func RecordCommandResult(action string, started time.Time, exit int, gateNotSati
 		}
 		// Match nicos-tools cli-invocations AppendLineWithin (durable=false):
 		// O_APPEND into the kernel page cache survives process crashes and stays
-		// consistent with atomic non-fsynced writeState crash-gap accounting
-		// without stalling every CLI invocation on an APFS NVMe flush barrier.
+		// consistent with append-only journal crash-gap accounting without
+		// stalling every CLI invocation on an APFS NVMe flush barrier.
 		closeErr := f.Close()
 		if err == nil {
 			err = closeErr
 		}
 	}
+	latUS := time.Since(begin).Microseconds()
+	if latUS < 0 {
+		latUS = 0
+	}
+	kind := byte('w')
 	if err != nil {
-		b.Failed++
-	} else {
-		b.Written++
+		kind = 'f'
 	}
-	b.LatencyUS = append(b.LatencyUS, time.Since(begin).Microseconds())
-	if len(b.LatencyUS) > 256 {
-		b.LatencyUS = b.LatencyUS[len(b.LatencyUS)-256:]
+	var finishBuf [48]byte
+	finishLine := append(finishBuf[:0], kind, ' ')
+	finishLine = strconv.AppendInt(finishLine, nowUnix, 10)
+	finishLine = append(finishLine, ' ')
+	finishLine = strconv.AppendInt(finishLine, latUS, 10)
+	finishLine = append(finishLine, '\n')
+	_, finishErr := journal.Write(finishLine)
+	closeJournalErr := journal.Close()
+	if finishErr == nil {
+		finishErr = closeJournalErr
 	}
-	finishErr := writeState(health, state)
 	if err != nil {
 		return err
 	}
 	if finishErr != nil {
 		return finishErr
 	}
-	if b.Attempted == 1 || state.MaintenanceError {
-		maintenanceErr := pruneCommandStreams(dir, now.Add(-35*24*time.Hour))
-		// The terminal state is already durable. Only persist again when
-		// maintenance changes its error flag; successful cleanup normally
-		// leaves it unchanged and needs no fourth fsync.
-		if maintenanceFailed := maintenanceErr != nil; state.MaintenanceError != maintenanceFailed {
-			state.MaintenanceError = maintenanceFailed
-			if err := writeState(health, state); err != nil {
-				return err
-			}
+	logSize := jfi.Size() + int64(len(attemptLine)+len(finishLine))
+	shouldCompact := logSize >= journalCompactBytes
+	if !shouldCompact && logCreated {
+		if _, statErr := os.Lstat(health); statErr == nil {
+			shouldCompact = true
 		}
-		return maintenanceErr
+	}
+	if !shouldCompact && jfi.Size() > 0 && !jfi.ModTime().UTC().Truncate(time.Hour).Equal(now.Truncate(time.Hour)) {
+		shouldCompact = true
+	}
+	if shouldCompact {
+		return compactShard(dir, health, logPath, now)
 	}
 	return nil
+}
+
+func tryFlock(f *os.File, how int) error {
+	for {
+		err := unix.Flock(int(f.Fd()), how)
+		if err != unix.EINTR {
+			return err
+		}
+	}
+}
+
+func fileIdentity(f *os.File) (uint64, uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return 0, 0, err
+	}
+	return uint64(st.Dev), uint64(st.Ino), nil
+}
+
+// openShardJournalShared acquires a shared flock on the live shard journal
+// inode. Concurrent writers share LOCK_SH and rely on atomic O_APPEND writes
+// (<64 bytes), eliminating directory-mutating lockfiles and double renames from
+// the hot path while preserving process-crash Attempted gap accounting.
+func openShardJournalShared(logPath string, create bool, timeout time.Duration) (*os.File, os.FileInfo, bool, error) {
+	deadline := time.Now().Add(timeout)
+	retry := time.Millisecond
+	for {
+		var (
+			f       *os.File
+			err     error
+			created bool
+		)
+		if create {
+			f, err = os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|unix.O_NOFOLLOW, 0600)
+			if errors.Is(err, os.ErrNotExist) {
+				f, err = os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|unix.O_NOFOLLOW, 0600)
+				created = err == nil
+			}
+		} else {
+			f, err = os.OpenFile(logPath, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, false, nil
+			}
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		fi, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return nil, nil, false, statErr
+		}
+		if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 {
+			_ = f.Close()
+			return nil, nil, false, fmt.Errorf("writer journal is not a private regular file")
+		}
+		if err := tryFlock(f, unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			_ = f.Close()
+			if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
+				return nil, nil, false, err
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, nil, false, fmt.Errorf("writer authority lock timed out after %s", timeout)
+			}
+			time.Sleep(min(retry, remaining))
+			retry = min(retry*2, 20*time.Millisecond)
+			continue
+		}
+		lfi, lstatErr := os.Lstat(logPath)
+		if lstatErr != nil || !os.SameFile(fi, lfi) {
+			_ = f.Close()
+			if time.Now().After(deadline) {
+				return nil, nil, false, fmt.Errorf("writer authority rotation timed out after %s", timeout)
+			}
+			continue
+		}
+		return f, fi, created, nil
+	}
+}
+
+func pruneBuckets(state *writerState, now time.Time) {
+	hour := now.UTC().Truncate(time.Hour)
+	dayCutoff := hour.Add(-35 * 24 * time.Hour)
+	latencyCutoff := hour.Add(-48 * time.Hour)
+	retained := state.Buckets[:0]
+	for _, b := range state.Buckets {
+		if !b.Hour.Before(dayCutoff) {
+			// Retain Attempted/Written/Failed counts across the full 35-day window,
+			// but drop per-call latency samples older than 48h so shard JSON files
+			// stay compact on every marshal/unmarshal cycle.
+			if b.Hour.Before(latencyCutoff) {
+				b.LatencyUS = nil
+			}
+			retained = append(retained, b)
+		}
+	}
+	state.Buckets = retained
+}
+
+func foldJournal(r io.Reader, state *writerState) (int, error) {
+	indexByHour := make(map[time.Time]int, len(state.Buckets)+2)
+	for i, b := range state.Buckets {
+		indexByHour[b.Hour] = i
+	}
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 4096), 64<<10)
+	records := 0
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		fields := bytes.Fields(line)
+		if len(fields) < 2 || len(fields[0]) != 1 {
+			return records, fmt.Errorf("invalid writer journal record")
+		}
+		sec, err := strconv.ParseInt(string(fields[1]), 10, 64)
+		if err != nil || sec <= 0 {
+			return records, fmt.Errorf("invalid writer journal timestamp")
+		}
+		ts := time.Unix(sec, 0).UTC()
+		hour := ts.Truncate(time.Hour)
+		if state.SchemaVersion == 0 {
+			state.SchemaVersion = 1
+		}
+		if state.StartedAt.IsZero() {
+			state.StartedAt = ts
+		}
+		idx, ok := indexByHour[hour]
+		if !ok {
+			idx = len(state.Buckets)
+			state.Buckets = append(state.Buckets, bucket{Hour: hour})
+			indexByHour[hour] = idx
+		}
+		b := &state.Buckets[idx]
+		switch fields[0][0] {
+		case 'a':
+			if len(fields) != 2 {
+				return records, fmt.Errorf("invalid writer journal attempt record")
+			}
+			b.Attempted++
+		case 'w', 'f':
+			if len(fields) != 3 {
+				return records, fmt.Errorf("invalid writer journal result record")
+			}
+			lat, err := strconv.ParseInt(string(fields[2]), 10, 64)
+			if err != nil || lat < 0 {
+				return records, fmt.Errorf("invalid writer journal latency")
+			}
+			if fields[0][0] == 'w' {
+				b.Written++
+			} else {
+				b.Failed++
+			}
+			b.LatencyUS = append(b.LatencyUS, lat)
+			if len(b.LatencyUS) > 256 {
+				b.LatencyUS = b.LatencyUS[len(b.LatencyUS)-256:]
+			}
+		default:
+			return records, fmt.Errorf("unknown writer journal record")
+		}
+		records++
+	}
+	if err := scanner.Err(); err != nil {
+		return records, err
+	}
+	return records, nil
+}
+
+// compactShard folds a shard's append-only journal into its JSON snapshot and
+// rotates the journal to a fresh inode. It uses a non-blocking LOCK_EX so
+// compaction never stalls hot-path writers. Recording (JournalDev, JournalIno,
+// JournalOffset) in the snapshot makes a crash between snapshot rename and
+// journal rotation idempotent (zero double-counting).
+func compactShard(dir, health, logPath string, now time.Time) error {
+	f, err := os.OpenFile(logPath, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("writer journal is not a private regular file")
+	}
+	if err := tryFlock(f, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if err == unix.EWOULDBLOCK || err == unix.EAGAIN {
+			return nil
+		}
+		return err
+	}
+	lfi, err := os.Lstat(logPath)
+	if err != nil || !os.SameFile(fi, lfi) {
+		return nil
+	}
+	// Coordinate with any n-1 binary still holding a filelock on the JSON
+	// snapshot during rolling upgrade; skip cleanly if busy.
+	release, err := filelock.AcquireContext(context.Background(), health, 50*time.Millisecond)
+	if err != nil {
+		if errors.Is(err, filelock.ErrTimeout) {
+			return nil
+		}
+		return err
+	}
+	defer release()
+
+	state := writerState{SchemaVersion: 1, StartedAt: now}
+	hasHealth := false
+	if raw, err := readBounded(health, 4<<20); err == nil {
+		if err = json.Unmarshal(raw, &state); err != nil || !validWriterState(state) {
+			return fmt.Errorf("invalid writer authority")
+		}
+		hasHealth = true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	dev, ino, err := fileIdentity(f)
+	if err != nil {
+		return err
+	}
+	var startOffset int64
+	if state.JournalDev == dev && state.JournalIno == ino {
+		startOffset = state.JournalOffset
+		if fi.Size() < startOffset {
+			return fmt.Errorf("writer journal truncated below compacted offset")
+		}
+	}
+	if startOffset > 0 {
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	endOffset := fi.Size()
+	if !hasHealth {
+		state.StartedAt = time.Time{}
+	}
+	hadCurrentHour := false
+	currentHour := now.UTC().Truncate(time.Hour)
+	for _, b := range state.Buckets {
+		if b.Hour.Equal(currentHour) {
+			hadCurrentHour = true
+			break
+		}
+	}
+	records, err := foldJournal(io.LimitReader(f, 4<<20), &state)
+	if err != nil {
+		return err
+	}
+	if !hasHealth && records == 0 {
+		return nil
+	}
+	if state.StartedAt.IsZero() {
+		state.StartedAt = now
+	}
+	pruneBuckets(&state, now)
+	var maintenanceErr error
+	if !hadCurrentHour || state.MaintenanceError {
+		maintenanceErr = pruneCommandStreams(dir, now.Add(-35*24*time.Hour))
+		state.MaintenanceError = maintenanceErr != nil
+	}
+	state.JournalDev = dev
+	state.JournalIno = ino
+	state.JournalOffset = endOffset
+	if err := writeState(health, state); err != nil {
+		return err
+	}
+	newLog := logPath + ".new"
+	nf, err := os.OpenFile(newLog, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	closeErr := nf.Close()
+	if closeErr != nil {
+		_ = os.Remove(newLog)
+		return closeErr
+	}
+	if err := os.Rename(newLog, logPath); err != nil {
+		_ = os.Remove(newLog)
+		return err
+	}
+	return maintenanceErr
+}
+
+func readShardState(health, logPath string) (writerState, bool, error) {
+	journal, jfi, _, err := openShardJournalShared(logPath, false, journalLockTimeout)
+	if err != nil {
+		return writerState{}, false, err
+	}
+	if journal != nil {
+		defer journal.Close()
+	}
+	var state writerState
+	hasHealth := false
+	if raw, err := readBounded(health, 4<<20); err == nil {
+		if err = json.Unmarshal(raw, &state); err != nil || !validWriterState(state) {
+			return writerState{}, false, fmt.Errorf("invalid writer authority")
+		}
+		hasHealth = true
+	} else if !os.IsNotExist(err) {
+		return writerState{}, false, err
+	}
+	records := 0
+	if journal != nil {
+		dev, ino, err := fileIdentity(journal)
+		if err != nil {
+			return writerState{}, false, err
+		}
+		var startOffset int64
+		if state.JournalDev == dev && state.JournalIno == ino {
+			startOffset = state.JournalOffset
+			if jfi.Size() < startOffset {
+				return writerState{}, false, fmt.Errorf("writer journal truncated below compacted offset")
+			}
+		}
+		if startOffset > 0 {
+			if _, err := journal.Seek(startOffset, io.SeekStart); err != nil {
+				return writerState{}, false, err
+			}
+		}
+		records, err = foldJournal(io.LimitReader(journal, 4<<20), &state)
+		if err != nil {
+			return writerState{}, false, err
+		}
+	}
+	if !hasHealth && records == 0 {
+		return writerState{}, false, nil
+	}
+	if !validWriterState(state) {
+		return writerState{}, false, fmt.Errorf("invalid merged writer authority")
+	}
+	return state, true, nil
 }
 
 // A marker has a fixed name per shard, so repeated failures cannot grow files.
@@ -374,8 +700,10 @@ func ReadProductWriterHealthSince(since time.Time) CLIWriterHealthReport {
 	// The source field states the exact authority. Absence or corruption is
 	// unknown, never a zero-failure claim about the factory writer.
 	result := CLIWriterHealthReport{ObservedAt: time.Now().UTC(), Source: ProductSourceID + "-writer-v1", CoverageSince: since.UTC().Truncate(time.Hour), LatencyScope: "lock_queue_through_primary_append; last 256 observations per hour", FailureClasses: map[string]int64{}}
-	paths, err := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), ".writer-health-s*.json"))
-	faults, faultErr := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), ".writer-health-s*.fault"))
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now()))
+	jsonPaths, err := filepath.Glob(filepath.Join(dir, ".writer-health-s*.json"))
+	logPaths, logErr := filepath.Glob(filepath.Join(dir, ".writer-health-s*.log"))
+	faults, faultErr := filepath.Glob(filepath.Join(dir, ".writer-health-s*.fault"))
 	authorityFault := faultErr != nil
 	for _, path := range faults {
 		raw, e := readBounded(path, 1024)
@@ -390,22 +718,49 @@ func ReadProductWriterHealthSince(since time.Time) CLIWriterHealthReport {
 	if authorityFault {
 		result.UnknownReason = "authority_unavailable"
 	}
-	if err != nil || len(paths) == 0 {
+	if err != nil || logErr != nil {
 		return result
 	}
+	shardSet := map[string]struct{}{}
+	for _, p := range jsonPaths {
+		name := filepath.Base(p)
+		if suffix, ok := strings.CutPrefix(name, ".writer-health-"); ok {
+			if suffix, ok = strings.CutSuffix(suffix, ".json"); ok && suffix != "" {
+				shardSet[suffix] = struct{}{}
+			}
+		}
+	}
+	for _, p := range logPaths {
+		name := filepath.Base(p)
+		if suffix, ok := strings.CutPrefix(name, ".writer-health-"); ok {
+			if suffix, ok = strings.CutSuffix(suffix, ".log"); ok && suffix != "" {
+				shardSet[suffix] = struct{}{}
+			}
+		}
+	}
+	if len(shardSet) == 0 {
+		return result
+	}
+	shards := make([]string, 0, len(shardSet))
+	for s := range shardSet {
+		shards = append(shards, s)
+	}
+	sort.Strings(shards)
 	var latency []int64
 	result.Known = true
-	for _, path := range paths {
-		raw, err := readBounded(path, 4<<20)
-		if err != nil {
+	seenAny := false
+	for _, suffix := range shards {
+		health := filepath.Join(dir, ".writer-health-"+suffix+".json")
+		logPath := filepath.Join(dir, ".writer-health-"+suffix+".log")
+		state, hasState, readErr := readShardState(health, logPath)
+		if readErr != nil {
 			result.Known = false
 			continue
 		}
-		var state writerState
-		if json.Unmarshal(raw, &state) != nil || !validWriterState(state) {
-			result.Known = false
+		if !hasState {
 			continue
 		}
+		seenAny = true
 		if state.MaintenanceError {
 			result.FailureClasses["retention_io"]++
 		}
@@ -422,7 +777,7 @@ func ReadProductWriterHealthSince(since time.Time) CLIWriterHealthReport {
 			latency = append(latency, b.LatencyUS...)
 		}
 	}
-	if authorityFault {
+	if !seenAny || authorityFault {
 		result.Known = false
 	}
 	result.Gaps = result.Attempted - result.Written - result.Failed
@@ -465,7 +820,7 @@ func readBounded(path string, limit int64) ([]byte, error) {
 	return raw, nil
 }
 func validWriterState(s writerState) bool {
-	if s.SchemaVersion != 1 || len(s.Buckets) > 900 || s.StartedAt.IsZero() || s.StartedAt.After(time.Now().Add(5*time.Minute)) {
+	if s.SchemaVersion != 1 || s.JournalOffset < 0 || len(s.Buckets) > 900 || s.StartedAt.IsZero() || s.StartedAt.After(time.Now().Add(5*time.Minute)) {
 		return false
 	}
 	seen := map[time.Time]bool{}

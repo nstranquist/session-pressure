@@ -650,9 +650,16 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	var sourceFilesSent int
 	var sourceBytesSent int64
 	var sourceDelta remoteSourceUpload
+	var failureStage string
+	cleanupSafe := false
 	defer func() {
 		finishStage()
+		outcomeStage := failureStage
+		if outcomeStage == "" {
+			outcomeStage = stage
+		}
 		event := map[string]any{"event": "remote_work_finished", "duration_ms": time.Since(started).Milliseconds(), "timing_ms": timingMS, "source_bytes": sourceBytes, "delivery_id": os.Getenv("NDEV_COMMIT_DELIVERY_ID"), "operation": options.Command[1], "profile": profile, "runner_host": policy.Host, "runner_user": policy.User, "request_key": "pressure-" + job, "exit_code": exitCode, "failed": resultErr != nil || exitCode != 0, "placement_key": placementKey, "placement_family_key": placementKeys.Family}
+		applyRemoteWorkOutcome(event, classifyRemoteWorkOutcome(exitCode, resultErr, outcomeStage, cleanupSafe))
 		// The shared SQLite telemetry projection retains scalar attributes.
 		for stage, ms := range timingMS {
 			event[stage] = ms
@@ -735,8 +742,10 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 		uploadBytes = sourceBytes
 	}
 	sourceUploadMode, sourceFilesSent, sourceBytesSent, sourceDelta = uploadMode, uploadFiles, uploadBytes, deltaUpload
-	cleanupSafe := false
 	defer func() {
+		if resultErr != nil || exitCode != 0 {
+			failureStage = stage
+		}
 		nextStage("cleanup_ms")
 		if !cleanupSafe {
 			fmt.Fprintf(streams.Stderr, "session-pressure: retained remote inputs/artifacts at %s; request key pressure-%s (completion not confirmed)\n", remote, job)

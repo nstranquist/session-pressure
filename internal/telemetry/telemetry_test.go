@@ -1,7 +1,6 @@
 package telemetry
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nstranquist/session-pressure/internal/filelock"
+	"golang.org/x/sys/unix"
 )
 
 func TestWriterHealthAndPrivacy(t *testing.T) {
@@ -211,14 +210,19 @@ func TestAuthorityTimeoutIsVisibleInsteadOfZeroLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	shard := (uint64(os.Getpid()) + writerSequence.Load()) % 64
-	release, err := filelock.AcquireContext(context.Background(), filepath.Join(dir, fmt.Sprintf(".writer-health-s%02d.json", shard)), time.Second)
+	logPath := filepath.Join(dir, fmt.Sprintf(".writer-health-s%02d.log", shard))
+	holder, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer holder.Close()
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
 	if err := RecordCommand("status", time.Now(), 0); err == nil {
 		t.Fatal("held authority should fail")
 	}
+	_ = holder.Close()
 	h := ReadProductWriterHealthSince(time.Now().Add(-time.Hour))
 	if h.Known || h.UnknownReason != "authority_unavailable" || h.FailureClasses["authority_unavailable"] != 1 {
 		t.Fatalf("%+v", h)
@@ -277,5 +281,129 @@ func TestPrunesAgedLatencySlicesWhilePreservingCounts(t *testing.T) {
 	}
 	if !sawAged || !sawRecent {
 		t.Fatalf("missing expected buckets: aged=%t recent=%t", sawAged, sawRecent)
+	}
+}
+
+func TestCrashGapAccountingInJournalAndAfterCompaction(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	t.Setenv("NDEV_PRESSURE_WRAPPER", "")
+	t.Setenv("NDEV_TELEMETRY", "1")
+	now := time.Now().UTC()
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, now))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	health := filepath.Join(dir, ".writer-health-s01.json")
+	logPath := filepath.Join(dir, ".writer-health-s01.log")
+	// Simulate a process killed after registering Attempted and before writing
+	// the terminal result record.
+	if err := os.WriteFile(logPath, []byte(fmt.Sprintf("a %d\n", now.Unix())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := ReadProductWriterHealthSince(now.Add(-time.Hour))
+	if !h.Known || h.Attempted != 1 || h.Written != 0 || h.Failed != 0 || h.Gaps != 1 {
+		t.Fatalf("pre-compaction crash gap = %+v", h)
+	}
+	if err := compactShard(dir, health, logPath, now); err != nil {
+		t.Fatal(err)
+	}
+	h = ReadProductWriterHealthSince(now.Add(-time.Hour))
+	if !h.Known || h.Attempted != 1 || h.Written != 0 || h.Failed != 0 || h.Gaps != 1 {
+		t.Fatalf("post-compaction crash gap = %+v", h)
+	}
+}
+
+func TestCompactionCrashIdempotencyAvoidsDoubleCount(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	t.Setenv("NDEV_PRESSURE_WRAPPER", "")
+	t.Setenv("NDEV_TELEMETRY", "1")
+	now := time.Now().UTC()
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, now))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	health := filepath.Join(dir, ".writer-health-s02.json")
+	logPath := filepath.Join(dir, ".writer-health-s02.log")
+	first := fmt.Sprintf("a %d\nw %d 250\n", now.Unix(), now.Unix())
+	second := fmt.Sprintf("a %d\nw %d 450\n", now.Unix(), now.Unix())
+	if err := os.WriteFile(logPath, []byte(first+second), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, ino, err := fileIdentity(f)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Snapshot already folded `first`, then crashed before rotating logPath, and
+	// a later writer appended `second` to the same inode.
+	checkpoint := writerState{
+		SchemaVersion: 1,
+		StartedAt:     now.Truncate(time.Hour),
+		Buckets: []bucket{
+			{Hour: now.Truncate(time.Hour), Attempted: 1, Written: 1, LatencyUS: []int64{250}},
+		},
+		JournalDev:    dev,
+		JournalIno:    ino,
+		JournalOffset: int64(len(first)),
+	}
+	if err := writeState(health, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	h := ReadProductWriterHealthSince(now.Add(-time.Hour))
+	if !h.Known || h.Attempted != 2 || h.Written != 2 || h.Failed != 0 || h.Gaps != 0 || h.LatencySamples != 2 {
+		t.Fatalf("idempotent checkpoint merge = %+v", h)
+	}
+}
+
+func TestCorruptJournalIsUnknown(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	now := time.Now().UTC()
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, now))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".writer-health-s03.log"), []byte("corrupt line\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadProductWriterHealthSince(now.Add(-time.Hour)); got.Known {
+		t.Fatalf("corrupt journal reported known: %+v", got)
+	}
+}
+
+func TestConcurrentWriterLatencyUnderContention(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	t.Setenv("NDEV_PRESSURE_WRAPPER", "")
+	t.Setenv("NDEV_TELEMETRY", "1")
+	const workers = 16
+	const perWorker = 32
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				if err := RecordCommand("board", time.Now(), 0); err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	h := ReadProductWriterHealthSince(time.Now().Add(-time.Hour))
+	const total = workers * perWorker
+	if !h.Known || h.Attempted != total || h.Written != total || h.Failed != 0 || h.Gaps != 0 {
+		t.Fatalf("unexpected concurrent health: %+v", h)
+	}
+	if h.LatencyP95US >= 100_000 {
+		t.Fatalf("concurrent writer p95=%dus exceeded 100ms ceiling (max=%dus)", h.LatencyP95US, h.LatencyMaxUS)
 	}
 }

@@ -106,7 +106,16 @@ func recordControlEvent(dir string, event map[string]any) {
 	name, _ := event["event"].(string)
 	row := map[string]any{"schema_version": 1, "event": name, "ts": time.Now().UTC().Format(time.RFC3339Nano), "source": "session-pressure-work-control", "surface": "session-pressure", "command": "session pressure work control", "privacy": "local", "attrs": event}
 	if code, exists := event["exit_code"]; exists {
-		row["ok"] = code == 0
+		exitCode, hasInt := controlExitCode(code)
+		failed, _ := event["failed"].(bool)
+		ok := hasInt && exitCode == 0 && !failed
+		row["ok"] = ok
+		if _, hasClass := event["outcome_class"]; !hasClass && hasInt {
+			applyRemoteWorkOutcome(event, classifyControlExitFallback(exitCode, failed))
+		}
+	}
+	if errCode, ok := event["error_code"].(string); ok && errCode != "" {
+		row["error_code"] = errCode
 	}
 	body, err := json.Marshal(row)
 	if err != nil {
