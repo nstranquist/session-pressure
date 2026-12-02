@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Test runs get TMPDIR on their own volume.** On macOS, `work run` for the
+  `test` and `express-test` classes sets the command's `TMPDIR` to a
+  directory of its own on an APFS RAM disk (mount point in `/private/tmp`,
+  lease paths shorter than the system `TMPDIR` so Unix socket paths still
+  fit). Test temp files then no longer share file system commits with the
+  agent stores, which removes the cause of the fsync stalls that the
+  `mac-resource-headroom-v4` rule could only hold new work against.
+  `GOTMPDIR` stays on the caller's temp directory unless the caller set it,
+  so the go command's build files stay out of memory. The directory is
+  removed when the run ends. The RAM disk keeps the memory of the most data
+  it held at once, so the last run out removes lease directories that killed
+  runs left behind and detaches the RAM disk past the reclaim size, or at any
+  size while the swap thrash latch is set; the next test run creates a new
+  one. While the latch is set, new test runs keep the caller's `TMPDIR`.
+  Leases hold the volume lock shared, create and reclaim take it exclusive,
+  and a mount check makes sure no temp file lands on a bare mount point
+  directory. A caller `TMPDIR` that is not the system default is kept,
+  `SESSION_PRESSURE_TEST_TMPDIR=inherit` keeps it for one run, and
+  `work_limits.test_tmpdir: "inherit"` turns the RAM disk off for the host.
+  A RAM disk that cannot be used never blocks a run: the run keeps the
+  caller's `TMPDIR` and says so on stderr. Started work events carry
+  `tmpdir_placement` and `tmpdir_reason`, and product telemetry records
+  `session.pressure.test_tmpdir` for each placement and each reclaim check.
 - **Fsync stalls: the resident measures fsync latency, and resource
   admission holds new work during a stall.** A probe on its own goroutine
   rewrites 4 KiB of a private file in the data directory and calls fsync(2)

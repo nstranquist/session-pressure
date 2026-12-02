@@ -1838,6 +1838,9 @@ func RunWorkCommand(coordinator *WorkCoordinator, options WorkRunOptions, admiss
 		}
 		return 1, errors.Join(fmt.Errorf("configure leased command: %w", environmentErr), recordTerminal(WorkEventFailed, "configure_failed", nil))
 	}
+	tmpdir := prepareTestTmpdir(coordinator, options.Class, operationID, environment, streams.Stderr)
+	defer tmpdir.release(coordinator, streams.Stderr)
+	environment = tmpdir.environment
 	requestedArgv := requestedWorkArgv(command.Args)
 	if ioWrapped {
 		requestedArgv = options.Command
@@ -1883,6 +1886,7 @@ func RunWorkCommand(coordinator *WorkCoordinator, options WorkRunOptions, admiss
 		WaitMilliseconds: max(int64(0), childStartedAt.Sub(startedAt).Milliseconds()), Outcome: "child_bound",
 		AdmissionWaitMilliseconds: admissionWaitMS, QueueWaitMilliseconds: queueWaitMS,
 		PressureWaitMilliseconds: pressureWaitMS, PrestartMilliseconds: max(int64(0), childStartedAt.Sub(startedAt).Milliseconds()),
+		TmpdirPlacement: string(tmpdir.placement), TmpdirReason: tmpdir.reason,
 	}); eventErr != nil {
 		if gate != nil {
 			eventErr = errors.Join(eventErr, gate.Close())

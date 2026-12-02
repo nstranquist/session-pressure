@@ -225,7 +225,7 @@ func runWorkBatchCommand(args []string) int {
 	}
 	options.RetentionDays = policy.RetentionDays
 	code, err := sessionpressure.RunWorkBatch(
-		sessionpressure.NewWorkCoordinator(dir, policy.WorkLimits),
+		newWorkRunCoordinator(dir, policy.WorkLimits),
 		options,
 		manifest,
 		func() sessionpressure.Admission {
@@ -274,7 +274,7 @@ func runWorkCommandSource(args []string, reportPath string) (int, sessionpressur
 	options.RetentionDays = policy.RetentionDays
 	options.ExitReportPath = reportPath
 	code, err := sessionpressure.RunWorkCommandWithExpressReuse(
-		sessionpressure.NewWorkCoordinator(dir, policy.WorkLimits),
+		newWorkRunCoordinator(dir, policy.WorkLimits),
 		options,
 		func() sessionpressure.Admission {
 			return sessionpressure.ConfiguredWorkAdmission(context.Background(), options.Class)
@@ -286,6 +286,33 @@ func runWorkCommandSource(args []string, reportPath string) (int, sessionpressur
 		fmt.Fprintln(os.Stderr, "session-pressure:", err)
 	}
 	return code, sessionpressure.WorkExitSourceFor(err)
+}
+
+// newWorkRunCoordinator is the coordinator for leased work: test leases get
+// TMPDIR on the test volume, and each placement reaches product telemetry.
+func newWorkRunCoordinator(dir string, limits sessionpressure.WorkLimits) *sessionpressure.WorkCoordinator {
+	return sessionpressure.NewWorkCoordinator(dir, limits).WithTestVolume(sessionpressure.DefaultTestVolume(), recordTestTmpdir)
+}
+
+// recordTestTmpdir exports one test TMPDIR placement or volume reclaim. A
+// failed export never changes the run.
+func recordTestTmpdir(report sessionpressure.TestTmpdirReport) {
+	_ = telemetry.RecordWorkRunEvent(telemetry.TestTmpdirEvent, time.Now(), testTmpdirAttrs(report))
+}
+
+// testTmpdirAttrs holds numbers, booleans and closed-vocabulary labels only.
+func testTmpdirAttrs(report sessionpressure.TestTmpdirReport) map[string]any {
+	attrs := map[string]any{"action": report.Action, "reason": report.Reason}
+	switch report.Action {
+	case sessionpressure.TestTmpdirActionLease:
+		attrs["placement"] = string(report.Placement)
+		attrs["setup_ms"] = report.SetupMilliseconds
+	case sessionpressure.TestTmpdirActionReclaim:
+		attrs["resident_mb"] = report.ResidentMB
+		attrs["swept_dirs"] = report.SweptDirs
+		attrs["detached"] = report.Detached
+	}
+	return attrs
 }
 
 func configureMonitor(dir string, sampler *sessionpressure.Sampler, store *sessionpressure.TelemetryStore, policy sessionpressure.Policy, workCoordinator *sessionpressure.WorkCoordinator, starts24h int) *sessionpressure.Monitor {

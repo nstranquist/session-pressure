@@ -1,0 +1,526 @@
+package sessionpressure
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Test leases get TMPDIR on a volume of their own, an APFS RAM disk
+// (test_volume_darwin.go). Many test processes that create, sync and delete
+// fresh SQLite files at once stall the commits of the file system they write
+// to, and every other writer on that file system waits, the agent stores
+// included. A separate volume keeps that churn off the volume that holds the
+// stores. The volume is a RAM disk, so syncs on it do not wait for storage.
+//
+// Files on it last one lease: the lease directory goes away when the lease
+// ends. The RAM disk keeps the memory of the most data it held at once, so
+// the last lease out detaches it past a size, or when memory is short.
+
+// TestTmpdirEnv set to "inherit" keeps the caller's TMPDIR for one run.
+const TestTmpdirEnv = "SESSION_PRESSURE_TEST_TMPDIR"
+
+// Values of WorkLimits.TestTmpdir. "" means volume.
+const (
+	TestTmpdirModeVolume  = "volume"
+	TestTmpdirModeInherit = "inherit"
+)
+
+// TestTmpdirPlacement says where a test lease's TMPDIR pointed.
+type TestTmpdirPlacement string
+
+const (
+	// TestTmpdirIsolated: a lease directory on the test volume.
+	TestTmpdirIsolated TestTmpdirPlacement = "isolated"
+	// TestTmpdirCaller: the caller set its own TMPDIR, which the run keeps.
+	TestTmpdirCaller TestTmpdirPlacement = "caller"
+	// TestTmpdirOff: the policy or the caller turned the volume off.
+	TestTmpdirOff TestTmpdirPlacement = "off"
+	// TestTmpdirUnavailable: the volume could not be used; the run kept the
+	// caller's TMPDIR.
+	TestTmpdirUnavailable TestTmpdirPlacement = "unavailable"
+)
+
+// Reasons, one closed set for each placement.
+const (
+	TestTmpdirReasonMounted        = "mounted"
+	TestTmpdirReasonCreated        = "created"
+	TestTmpdirReasonCallerTmpdir   = "caller_tmpdir"
+	TestTmpdirReasonPolicy         = "policy"
+	TestTmpdirReasonEnv            = "env"
+	TestTmpdirReasonLockTimeout    = "lock_timeout"
+	TestTmpdirReasonCreateFailed   = "create_failed"
+	TestTmpdirReasonNotMounted     = "not_mounted"
+	TestTmpdirReasonLeaseDirFailed = "lease_dir_failed"
+	TestTmpdirReasonUnsafeMount    = "unsafe_mount_point"
+	TestTmpdirReasonMemoryPressure = "memory_pressure"
+)
+
+var testTmpdirReasons = map[TestTmpdirPlacement][]string{
+	TestTmpdirIsolated: {TestTmpdirReasonMounted, TestTmpdirReasonCreated},
+	TestTmpdirCaller:   {TestTmpdirReasonCallerTmpdir},
+	TestTmpdirOff:      {TestTmpdirReasonPolicy, TestTmpdirReasonEnv},
+	TestTmpdirUnavailable: {TestTmpdirReasonLockTimeout, TestTmpdirReasonCreateFailed, TestTmpdirReasonNotMounted,
+		TestTmpdirReasonLeaseDirFailed, TestTmpdirReasonUnsafeMount, TestTmpdirReasonMemoryPressure},
+}
+
+// validTestTmpdirPlacement accepts an empty pair (the run is not a test
+// lease, or the host has no test volume) or a placement with one of its
+// reasons.
+func validTestTmpdirPlacement(placement, reason string) bool {
+	if placement == "" {
+		return reason == ""
+	}
+	return slices.Contains(testTmpdirReasons[TestTmpdirPlacement(placement)], reason)
+}
+
+// Test TMPDIR telemetry actions.
+const (
+	TestTmpdirActionLease   = "lease"
+	TestTmpdirActionReclaim = "reclaim"
+)
+
+// Reclaim reasons, for each time the last lease out ran a reclaim.
+const (
+	TestVolumeReclaimKept           = "kept"
+	TestVolumeReclaimStaleDirs      = "stale_dirs"
+	TestVolumeReclaimOverCap        = "over_cap"
+	TestVolumeReclaimMemoryPressure = "memory_pressure"
+	TestVolumeReclaimDetachFailed   = "detach_failed"
+)
+
+// TestTmpdirReport is one content-free observation for product telemetry:
+// numbers and closed-vocabulary labels only.
+type TestTmpdirReport struct {
+	Action            string
+	Placement         TestTmpdirPlacement
+	Reason            string
+	SetupMilliseconds int64
+	ResidentMB        int64
+	SweptDirs         int
+	Detached          bool
+}
+
+const (
+	testVolumeName = "session-pressure-tests"
+	// testVolumeLeaseIDLen keeps lease paths short: macOS limits a Unix
+	// socket path to the size of sun_path, and tests bind sockets in TMPDIR.
+	testVolumeLeaseIDLen = 12
+	testVolumeLockPoll   = 25 * time.Millisecond
+	testVolumeAttempts   = 3
+	testTmpdirSetupLimit = 2 * time.Minute
+	// testVolumeReclaimBytes is the RAM disk memory above which the last
+	// lease out detaches it. The RAM disk does not give back the memory of
+	// deleted files. The next lease creates a new one.
+	testVolumeReclaimBytes = 1 << 30
+	// testVolumeStaleLease is how old a leftover lease directory must be
+	// before the last lease out removes it. A work run that was killed leaves
+	// its directory; its test processes can still run for a while.
+	testVolumeStaleLease = 6 * time.Hour
+)
+
+// TestVolume is the RAM disk for test TMPDIRs. Dir holds the lock file.
+// MountPoint is short so that lease paths stay short. Every lease holds the
+// lock shared for its whole run; create and reclaim take it exclusive.
+type TestVolume struct {
+	Dir          string
+	MountPoint   string
+	LockTimeout  time.Duration
+	ReclaimBytes int64
+	StaleLease   time.Duration
+	Now          func() time.Time
+	// Create makes the volume and mounts it at the mount point. Detach
+	// removes it (never by force). Mounted reports whether the volume is
+	// mounted there, not just a directory. Resident returns the memory the
+	// volume holds.
+	Create   func(ctx context.Context, mountPoint string) error
+	Detach   func(ctx context.Context, mountPoint string) error
+	Mounted  func(mountPoint string) bool
+	Resident func(mountPoint string) (int64, error)
+}
+
+func (volume *TestVolume) mountPoint() string { return volume.MountPoint }
+func (volume *TestVolume) lockPath() string   { return filepath.Join(volume.Dir, "lock") }
+
+// leaseName is the directory name of one lease on the volume root.
+func leaseName(operationID string) string {
+	return operationID[:min(len(operationID), testVolumeLeaseIDLen)]
+}
+
+var leaseDirName = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// TestTmpdirLease is one test run's directory on the volume. It holds the
+// volume lock shared until Release.
+type TestTmpdirLease struct {
+	Dir    string
+	volume *TestVolume
+	lock   *os.File
+}
+
+// testVolumeError carries the closed reason for an unavailable volume.
+type testVolumeError struct {
+	reason string
+	err    error
+}
+
+func (e *testVolumeError) Error() string { return e.reason + ": " + e.err.Error() }
+func (e *testVolumeError) Unwrap() error { return e.err }
+
+func testVolumeFailure(reason string, err error) error {
+	return &testVolumeError{reason: reason, err: err}
+}
+
+// Acquire makes a lease directory on the mounted volume. It creates the
+// volume when it is not mounted. The reason says which of those it did.
+func (volume *TestVolume) Acquire(ctx context.Context, operationID string) (*TestTmpdirLease, string, error) {
+	if err := os.MkdirAll(volume.Dir, 0o700); err != nil {
+		return nil, TestTmpdirReasonLeaseDirFailed, testVolumeFailure(TestTmpdirReasonLeaseDirFailed, err)
+	}
+	if err := ownedMountPoint(volume.mountPoint()); err != nil {
+		return nil, TestTmpdirReasonUnsafeMount, testVolumeFailure(TestTmpdirReasonUnsafeMount, err)
+	}
+	lock, err := os.OpenFile(volume.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, TestTmpdirReasonLockTimeout, testVolumeFailure(TestTmpdirReasonLockTimeout, err)
+	}
+	fail := func(reason string, err error) (*TestTmpdirLease, string, error) {
+		_ = lock.Close()
+		return nil, reason, testVolumeFailure(reason, err)
+	}
+	deadline := volume.now().Add(volume.LockTimeout)
+	reason := TestTmpdirReasonMounted
+	mounted := false
+	for attempt := 0; attempt < testVolumeAttempts && !mounted; attempt++ {
+		if err := volume.lockUntil(ctx, lock, unix.LOCK_SH, deadline); err != nil {
+			return fail(TestTmpdirReasonLockTimeout, err)
+		}
+		if volume.Mounted(volume.mountPoint()) {
+			mounted = true
+			break
+		}
+		if err := volume.lockUntil(ctx, lock, unix.LOCK_EX, deadline); err != nil {
+			return fail(TestTmpdirReasonLockTimeout, err)
+		}
+		if !volume.Mounted(volume.mountPoint()) {
+			if err := volume.Create(ctx, volume.mountPoint()); err != nil {
+				return fail(TestTmpdirReasonCreateFailed, err)
+			}
+			reason = TestTmpdirReasonCreated
+		}
+		// The next pass takes the lock shared again and checks the mount
+		// once more: a reclaim can detach between the two locks.
+	}
+	if !mounted {
+		return fail(TestTmpdirReasonNotMounted, errors.New("test volume is not mounted after create"))
+	}
+	dir := filepath.Join(volume.mountPoint(), leaseName(operationID))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return fail(TestTmpdirReasonLeaseDirFailed, err)
+	}
+	return &TestTmpdirLease{Dir: dir, volume: volume, lock: lock}, reason, nil
+}
+
+func (volume *TestVolume) now() time.Time {
+	if volume.Now != nil {
+		return volume.Now()
+	}
+	return time.Now()
+}
+
+// lockUntil takes the lock without blocking past the deadline. Changing a
+// held lock's mode releases it first, so two holders never deadlock on an
+// upgrade.
+func (volume *TestVolume) lockUntil(ctx context.Context, lock *os.File, how int, deadline time.Time) error {
+	for {
+		err := unix.Flock(int(lock.Fd()), how|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			return err
+		}
+		if !volume.now().Before(deadline) {
+			return fmt.Errorf("test volume lock busy for %s", volume.LockTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(testVolumeLockPoll):
+		}
+	}
+}
+
+// TestVolumeReclaim is what the last lease out did.
+type TestVolumeReclaim struct {
+	Ran            bool
+	SweptDirs      int
+	ResidentMB     int64
+	MemoryPressure bool
+	Detached       bool
+	DetachFailed   bool
+}
+
+// Reason is the closed reclaim reason, or "" when no reclaim ran.
+func (reclaim TestVolumeReclaim) Reason() string {
+	switch {
+	case !reclaim.Ran:
+		return ""
+	case reclaim.DetachFailed:
+		return TestVolumeReclaimDetachFailed
+	case reclaim.Detached && reclaim.MemoryPressure:
+		return TestVolumeReclaimMemoryPressure
+	case reclaim.Detached:
+		return TestVolumeReclaimOverCap
+	case reclaim.SweptDirs > 0:
+		return TestVolumeReclaimStaleDirs
+	}
+	return TestVolumeReclaimKept
+}
+
+// Release removes the lease directory. When no other lease holds the volume,
+// it also removes stale lease directories and detaches the volume past the
+// reclaim size, or at any size when memory is short.
+func (lease *TestTmpdirLease) Release(memoryPressure bool) (TestVolumeReclaim, error) {
+	defer lease.lock.Close()
+	removeErr := os.RemoveAll(lease.Dir)
+	// Exclusive without waiting: it only succeeds when this was the last
+	// lease. Failing releases this lease's shared hold, which is fine here.
+	if unix.Flock(int(lease.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
+		return TestVolumeReclaim{}, removeErr
+	}
+	reclaim, err := lease.volume.reclaim(memoryPressure)
+	return reclaim, errors.Join(removeErr, err)
+}
+
+// reclaim runs under the exclusive lock.
+func (volume *TestVolume) reclaim(memoryPressure bool) (TestVolumeReclaim, error) {
+	reclaim := TestVolumeReclaim{MemoryPressure: memoryPressure}
+	var errs []error
+	if !volume.Mounted(volume.mountPoint()) {
+		return reclaim, nil
+	}
+	reclaim.Ran = true
+	entries, err := os.ReadDir(volume.mountPoint())
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cutoff := volume.now().Add(-volume.StaleLease)
+	for _, entry := range entries {
+		// The volume root also holds file system entries; only lease
+		// directories are swept.
+		if !entry.IsDir() || !leaseDirName.MatchString(entry.Name()) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(volume.mountPoint(), entry.Name())); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		reclaim.SweptDirs++
+	}
+	resident, err := volume.Resident(volume.mountPoint())
+	if err != nil {
+		errs = append(errs, err)
+	}
+	reclaim.ResidentMB = resident >> 20
+	// Detach when the size is known to be over the cap, or when memory is
+	// short whatever the size.
+	if !memoryPressure && (err != nil || resident <= volume.ReclaimBytes) {
+		return reclaim, errors.Join(errs...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	// Never force: a busy volume still has a test process with open files.
+	if err := volume.Detach(ctx, volume.mountPoint()); err != nil {
+		reclaim.DetachFailed = true
+		return reclaim, errors.Join(append(errs, err)...)
+	}
+	reclaim.Detached = true
+	return reclaim, errors.Join(errs...)
+}
+
+// ownedMountPoint makes the mount point, or checks the one there: a
+// directory of this user, not a link. It is in a shared temp directory.
+func ownedMountPoint(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("mount point %s is not a directory of this user", path)
+	}
+	return nil
+}
+
+// testTmpdirDecision picks the placement before any volume work. applies is
+// false for a run that is not a test lease.
+func testTmpdirDecision(class WorkClass, mode string, environ []string) (placement TestTmpdirPlacement, reason string, applies bool) {
+	if class != WorkClassTest && class != WorkClassExpressTest {
+		return "", "", false
+	}
+	if mode == TestTmpdirModeInherit {
+		return TestTmpdirOff, TestTmpdirReasonPolicy, true
+	}
+	if value, _ := environValue(environ, TestTmpdirEnv); value == TestTmpdirModeInherit {
+		return TestTmpdirOff, TestTmpdirReasonEnv, true
+	}
+	if value, _ := environValue(environ, "TMPDIR"); !systemTempDir(value) {
+		return TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true
+	}
+	return TestTmpdirIsolated, "", true
+}
+
+var darwinUserTempDir = regexp.MustCompile(`^(/private)?/var/folders/[^/]+/[^/]+/T/?$`)
+
+// systemTempDir reports whether TMPDIR is unset or a system default, which
+// means the caller did not choose it.
+func systemTempDir(value string) bool {
+	switch strings.TrimSuffix(value, "/") {
+	case "", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp":
+		return true
+	}
+	return darwinUserTempDir.MatchString(value)
+}
+
+// environValue returns the first value of name, as the process environment
+// does.
+func environValue(environ []string, name string) (string, bool) {
+	for _, entry := range environ {
+		if key, value, found := strings.Cut(entry, "="); found && key == name {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func withEnvironValue(environ []string, name, value string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, entry := range environ {
+		if key, _, found := strings.Cut(entry, "="); found && key == name {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, name+"="+value)
+}
+
+// testTmpdirSetup is one run's TMPDIR placement and, when isolated, its lease.
+type testTmpdirSetup struct {
+	placement   TestTmpdirPlacement
+	reason      string
+	environment []string
+	lease       *TestTmpdirLease
+}
+
+// prepareTestTmpdir points a test lease's TMPDIR at its own directory on the
+// test volume. Any failure keeps the caller's TMPDIR: the volume is an
+// optimization and never blocks a run.
+func prepareTestTmpdir(coordinator *WorkCoordinator, class WorkClass, operationID string, environment []string, stderr io.Writer) testTmpdirSetup {
+	setup := testTmpdirSetup{environment: environment}
+	if coordinator.TestVolume == nil {
+		return setup
+	}
+	placement, reason, applies := testTmpdirDecision(class, coordinator.Limits.TestTmpdir, environment)
+	if !applies {
+		return setup
+	}
+	setup.placement, setup.reason = placement, reason
+	report := TestTmpdirReport{Action: TestTmpdirActionLease}
+	if placement == TestTmpdirIsolated && coordinator.testVolumeMemoryPressure() {
+		// Files on the RAM disk are memory. When memory is short they go to
+		// the caller's TMPDIR instead.
+		setup.placement, setup.reason = TestTmpdirUnavailable, TestTmpdirReasonMemoryPressure
+	}
+	if setup.placement == TestTmpdirIsolated {
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), testTmpdirSetupLimit)
+		lease, how, err := coordinator.TestVolume.Acquire(ctx, operationID)
+		cancel()
+		report.SetupMilliseconds = time.Since(started).Milliseconds()
+		setup.reason = how
+		if err != nil {
+			setup.placement = TestTmpdirUnavailable
+			fmt.Fprintln(stderr, "ndev session pressure: test TMPDIR volume unavailable; the run keeps the caller TMPDIR:", err)
+		} else {
+			setup.lease = lease
+			setup.environment = isolatedTestEnvironment(environment, lease.Dir)
+		}
+	}
+	report.Placement, report.Reason = setup.placement, setup.reason
+	coordinator.notifyTestTmpdir(report)
+	return setup
+}
+
+// isolatedTestEnvironment points TMPDIR at the lease directory. The go
+// command builds packages and test binaries in GOTMPDIR, or in TMPDIR when
+// GOTMPDIR is unset; those files are large and are not synced, so they stay
+// in the caller's temp directory and out of the RAM disk.
+func isolatedTestEnvironment(environment []string, leaseDir string) []string {
+	if value, _ := environValue(environment, "GOTMPDIR"); value == "" {
+		callerTemp, _ := environValue(environment, "TMPDIR")
+		if callerTemp == "" {
+			callerTemp = "/tmp"
+		}
+		environment = withEnvironValue(environment, "GOTMPDIR", callerTemp)
+	}
+	return withEnvironValue(environment, "TMPDIR", leaseDir)
+}
+
+// testVolumeMemoryPressure reports whether the latest fresh sample has the
+// swap thrash latch set.
+func (coordinator *WorkCoordinator) testVolumeMemoryPressure() bool {
+	snapshot, ok := NewTelemetryStore(coordinator.Dir).ReadLatest()
+	if !ok || snapshot.Timestamp.IsZero() {
+		return false
+	}
+	return coordinator.now().Sub(snapshot.Timestamp) <= headroomSampleTTL && snapshot.SwapThrashLatched
+}
+
+// release ends the lease and reports the reclaim when the last lease out ran
+// one.
+func (setup testTmpdirSetup) release(coordinator *WorkCoordinator, stderr io.Writer) {
+	if setup.lease == nil {
+		return
+	}
+	reclaim, err := setup.lease.Release(coordinator.testVolumeMemoryPressure())
+	if err != nil {
+		fmt.Fprintln(stderr, "ndev session pressure: release test TMPDIR:", err)
+	}
+	if reason := reclaim.Reason(); reason != "" {
+		coordinator.notifyTestTmpdir(TestTmpdirReport{
+			Action: TestTmpdirActionReclaim, Reason: reason, ResidentMB: reclaim.ResidentMB,
+			SweptDirs: reclaim.SweptDirs, Detached: reclaim.Detached,
+		})
+	}
+}
+
+func (coordinator *WorkCoordinator) notifyTestTmpdir(report TestTmpdirReport) {
+	if coordinator.TestTmpdirNotifier != nil {
+		coordinator.TestTmpdirNotifier(report)
+	}
+}
+
+// WithTestVolume turns on the isolated test TMPDIR for this coordinator's
+// runs. A nil volume (no support on this OS) leaves it off.
+func (coordinator *WorkCoordinator) WithTestVolume(volume *TestVolume, notifier func(TestTmpdirReport)) *WorkCoordinator {
+	coordinator.TestVolume = volume
+	coordinator.TestTmpdirNotifier = notifier
+	return coordinator
+}

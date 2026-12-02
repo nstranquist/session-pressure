@@ -4793,6 +4793,12 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "test_tmpdir",
+            "schema": {
+              "type": "string"
+            }
           }
         ]
       }
@@ -6177,6 +6183,18 @@
             "name": "throttle_cores",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "tmpdir_placement",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tmpdir_reason",
+            "schema": {
+              "type": "string"
             }
           },
           {

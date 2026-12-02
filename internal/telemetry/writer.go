@@ -243,6 +243,31 @@ func RecordResidentEvent(event string, at time.Time, attrs map[string]any) error
 	return appendProductEvent(e)
 }
 
+// TestTmpdirEvent is one test lease's TMPDIR placement, or one reclaim of
+// the test volume, recorded by the work run.
+const TestTmpdirEvent = "session.pressure.test_tmpdir"
+
+var workRunEvents = map[string]bool{TestTmpdirEvent: true}
+
+// RecordWorkRunEvent appends one product event from a work run. Unlike the
+// command event it is not a duplicate of what the ndev wrapper records, so
+// the wrapper marker does not skip it. attrs must hold numbers, booleans and
+// closed-vocabulary labels only.
+func RecordWorkRunEvent(event string, at time.Time, attrs map[string]any) error {
+	if productTelemetryOff() {
+		return nil
+	}
+	if !workRunEvents[event] {
+		return fmt.Errorf("unknown work run event %q", event)
+	}
+	ok := true
+	e := Event{SchemaVersion: 1, Event: event, TS: at.UTC().Format(time.RFC3339Nano), Source: ProductSourceID, Surface: "session-pressure", OK: &ok, Privacy: "local", Attrs: attrs}
+	if len(ValidateEventPrivacy(e)) > 0 {
+		return fmt.Errorf("work run event failed privacy validation")
+	}
+	return appendProductEvent(e)
+}
+
 // appendProductEvent appends one validated event to a PID shard of the
 // product source, with the shard's attempt journal around the write.
 func appendProductEvent(e Event) error {

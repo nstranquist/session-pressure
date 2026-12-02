@@ -460,3 +460,38 @@ func TestResidentEventsShareTheWriterAndStayPrivate(t *testing.T) {
 		t.Fatalf("disabled telemetry still wrote: %+v", h)
 	}
 }
+
+func TestWorkRunEventsRecordFromTheProductSurface(t *testing.T) {
+	t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())
+	t.Setenv("NDEV_TELEMETRY", "1")
+	t.Setenv("NDEV_PRESSURE_WRAPPER", "1") // a wrapper skips command rows, never work run rows
+	at := time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC)
+	lease := map[string]any{"action": "lease", "placement": "isolated", "reason": "mounted", "setup_ms": int64(2), "backing_mb": int64(300)}
+	if err := RecordWorkRunEvent(TestTmpdirEvent, at, lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordWorkRunEvent(FsyncStallEvent, at, map[string]any{}); err == nil {
+		t.Fatal("a resident event was accepted from the work run")
+	}
+	if err := RecordWorkRunEvent(TestTmpdirEvent, at, map[string]any{"reason": "/private/tmp/pressure-tests-501/0123456789ab"}); err == nil {
+		t.Fatal("a path in a work run event passed privacy validation")
+	}
+	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), "events-*.jsonl"))
+	var events []Event
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var e Event
+			if err := json.Unmarshal([]byte(line), &e); err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, e)
+		}
+	}
+	if len(events) != 1 || events[0].Event != TestTmpdirEvent || events[0].Surface != "session-pressure" || events[0].Attrs["placement"] != "isolated" || events[0].TS != "2026-12-02T05:00:00Z" {
+		t.Fatalf("events = %+v", events)
+	}
+}

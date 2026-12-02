@@ -202,6 +202,12 @@ type WorkLimits struct {
 	// it exists only to roll back a live host. Nico, 2026-11-17: admission is
 	// resource-based, with no human-set count.
 	Admission string `json:"admission,omitempty"`
+	// TestTmpdir places the TMPDIR of test leases (test_tmpdir.go). "" or
+	// "volume" (the default) gives each test lease a directory on a RAM
+	// disk, so test temp files do not share file system commits with the
+	// agent stores. "inherit" keeps the caller's TMPDIR on this
+	// host. One run can keep it with SESSION_PRESSURE_TEST_TMPDIR=inherit.
+	TestTmpdir string `json:"test_tmpdir,omitempty"`
 	// AllowOverrideBeyondCapacity lets an explicit operator override (work
 	// override) admit its waiter past the weighted Capacity ceiling. It
 	// widens only that logical cap: the host-pressure admission gate -
@@ -705,6 +711,11 @@ func (policy Policy) Validate() error {
 	case "", WorkAdmissionResource, WorkAdmissionWeighted:
 	default:
 		return fmt.Errorf("work admission %q must be %s or %s", w.Admission, WorkAdmissionResource, WorkAdmissionWeighted)
+	}
+	switch w.TestTmpdir {
+	case "", TestTmpdirModeVolume, TestTmpdirModeInherit:
+	default:
+		return fmt.Errorf("work test_tmpdir %q must be %s or %s", w.TestTmpdir, TestTmpdirModeVolume, TestTmpdirModeInherit)
 	}
 	if w.WarningCapacity < 1 || w.WarningCapacity > w.Capacity {
 		return errors.New("work warning_capacity must be positive and no greater than capacity")

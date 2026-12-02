@@ -159,6 +159,37 @@ derate's part. If `swap_derate.verdict` is `over_budget`, loosen in
 | Set `swap_thrash_capacity` to `capacity` | Turn the derate off; the latch still reports |
 | Set `swap_thrash_external_release_seconds` to `-1` | Strict: hold work for the whole storm |
 
+### Test TMPDIR volume
+
+On macOS, `work run --class test` and `--class express-test` point the
+command's `TMPDIR` at a directory of its own on an APFS RAM disk mounted in
+`/private/tmp`. Test temp files then do not share file system commits with
+the agent stores, so a burst of tests that create and sync fresh SQLite files
+cannot stall every other writer. The directory is removed when the run ends.
+`GOTMPDIR` stays on the caller's temp directory, unless the caller set it, so
+the go command's build files do not take memory.
+
+Files on the RAM disk take memory, and the RAM disk keeps the memory of the
+most data it held at once. Its size is capped at a share of physical memory.
+When the last test run out finds it past the reclaim size, it detaches the
+RAM disk, and the next test run creates a new one. While the swap thrash
+latch is set, new test runs keep the caller's `TMPDIR` and the last run out
+detaches the RAM disk at any size.
+
+A test that writes more temp data than the RAM disk holds, or that must keep
+its files on disk, keeps its own `TMPDIR`:
+
+| Setting | Effect |
+|---|---|
+| `SESSION_PRESSURE_TEST_TMPDIR=inherit` | This run keeps the caller's `TMPDIR` |
+| A `TMPDIR` that is not the system default | The run keeps it |
+| `work_limits.test_tmpdir: "inherit"` in `policy.json` | The RAM disk is off for this host |
+
+If the RAM disk cannot be used, the run keeps the caller's `TMPDIR` and says
+so on stderr. Started work events record `tmpdir_placement` and
+`tmpdir_reason`, and product telemetry records `session.pressure.test_tmpdir`
+for each placement and for each time the last run out checks the RAM disk.
+
 ### Override beyond capacity
 
 `work override` (Run now) normally changes queue order only: the selected

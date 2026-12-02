@@ -244,6 +244,10 @@ type WorkEvent struct {
 	// ResourceRule naming the rule. Empty when the weighted cap decided.
 	ResourceDecision string `json:"resource_decision,omitempty"`
 	ResourceRule     string `json:"resource_rule,omitempty"`
+	// TmpdirPlacement says where a test lease's TMPDIR pointed, on started
+	// events (test_tmpdir.go); TmpdirReason is its closed reason.
+	TmpdirPlacement string `json:"tmpdir_placement,omitempty"`
+	TmpdirReason    string `json:"tmpdir_reason,omitempty"`
 }
 
 func (event WorkEvent) Validate() error {
@@ -388,6 +392,9 @@ func (event WorkEvent) Validate() error {
 	case "", "cpu", "io", "memory", "storage", "swap", "thermal", "unknown":
 	default:
 		return fmt.Errorf("unknown work pressure_dimension %q", event.PressureDimension)
+	}
+	if !validTestTmpdirPlacement(event.TmpdirPlacement, event.TmpdirReason) {
+		return fmt.Errorf("work event tmpdir placement %q with reason %q is not in the closed vocabulary", event.TmpdirPlacement, event.TmpdirReason)
 	}
 	if (event.Event == WorkEventAcquired || event.Event == WorkEventReserved || event.Event == WorkEventReacquired || event.Event == WorkEventStarted || event.Event == WorkEventCompleted) && event.LeaseID == "" {
 		return fmt.Errorf("work %s event requires lease_id", event.Event)

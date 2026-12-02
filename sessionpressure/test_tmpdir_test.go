@@ -1,0 +1,692 @@
+package sessionpressure
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// fakeTestVolume is a TestVolume whose RAM disk and mount check are in
+// memory.
+type fakeTestVolume struct {
+	*TestVolume
+	mu          sync.Mutex
+	mounted     bool
+	calls       []string
+	createErr   error
+	detachErr   error
+	mountOnly   bool // create succeeds but the mount never appears
+	resident    int64
+	residentErr error
+	creates     int
+}
+
+func newFakeTestVolume(t *testing.T) *fakeTestVolume {
+	t.Helper()
+	fake := &fakeTestVolume{}
+	fake.TestVolume = &TestVolume{
+		Dir: t.TempDir(), MountPoint: filepath.Join(t.TempDir(), "mount"),
+		LockTimeout: 2 * time.Second, ReclaimBytes: 100 << 20, StaleLease: time.Hour, Now: time.Now,
+		Create: func(_ context.Context, mountPoint string) error {
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			fake.calls = append(fake.calls, "create")
+			fake.creates++
+			if fake.createErr != nil {
+				return fake.createErr
+			}
+			if mountPoint != fake.mountPoint() {
+				return errors.New("create at the wrong mount point " + mountPoint)
+			}
+			if !fake.mountOnly {
+				fake.mounted = true
+			}
+			return nil
+		},
+		Detach: func(_ context.Context, mountPoint string) error {
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			fake.calls = append(fake.calls, "detach")
+			if fake.detachErr != nil {
+				return fake.detachErr
+			}
+			fake.mounted = false
+			return nil
+		},
+		Mounted: func(mountPoint string) bool {
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			return fake.mounted && mountPoint == fake.mountPoint()
+		},
+		Resident: func(string) (int64, error) {
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			return fake.resident, fake.residentErr
+		},
+	}
+	return fake
+}
+
+func (fake *fakeTestVolume) callList() string {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	return strings.Join(fake.calls, ",")
+}
+
+func TestTestTmpdirDecision(t *testing.T) {
+	userTemp := "TMPDIR=/var/folders/zz/abcdefghijklmnopqrstuvwx0000gn/T/"
+	for _, tc := range []struct {
+		name      string
+		class     WorkClass
+		mode      string
+		environ   []string
+		placement TestTmpdirPlacement
+		reason    string
+		applies   bool
+	}{
+		{"build is not a test lease", WorkClassBuild, "", []string{userTemp}, "", "", false},
+		{"default user temp", WorkClassTest, "", []string{userTemp}, TestTmpdirIsolated, "", true},
+		{"express test", WorkClassExpressTest, "", []string{userTemp}, TestTmpdirIsolated, "", true},
+		{"unset TMPDIR", WorkClassTest, "", nil, TestTmpdirIsolated, "", true},
+		{"private tmp", WorkClassTest, TestTmpdirModeVolume, []string{"TMPDIR=/private/tmp/"}, TestTmpdirIsolated, "", true},
+		{"explicit volume env", WorkClassTest, "", []string{TestTmpdirEnv + "=volume", "TMPDIR=/tmp"}, TestTmpdirIsolated, "", true},
+		{"policy inherit", WorkClassTest, TestTmpdirModeInherit, []string{userTemp}, TestTmpdirOff, TestTmpdirReasonPolicy, true},
+		{"env inherit", WorkClassTest, "", []string{TestTmpdirEnv + "=inherit", userTemp}, TestTmpdirOff, TestTmpdirReasonEnv, true},
+		{"caller TMPDIR", WorkClassTest, "", []string{"TMPDIR=/Users/me/tmp"}, TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true},
+		{"nested user temp of another user", WorkClassTest, "", []string{"TMPDIR=/var/folders/aa/bb/T/x"}, TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			placement, reason, applies := testTmpdirDecision(tc.class, tc.mode, tc.environ)
+			if placement != tc.placement || reason != tc.reason || applies != tc.applies {
+				t.Fatalf("got %q/%q/%v, want %q/%q/%v", placement, reason, applies, tc.placement, tc.reason, tc.applies)
+			}
+		})
+	}
+}
+
+func TestTestVolumeAcquireCreatesSharesAndReclaims(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	first, reason, err := fake.Acquire(context.Background(), "op1")
+	if err != nil || reason != TestTmpdirReasonCreated {
+		t.Fatalf("first acquire reason=%q err=%v", reason, err)
+	}
+	if want := filepath.Join(fake.mountPoint(), "op1"); first.Dir != want {
+		t.Fatalf("lease dir %q, want %q", first.Dir, want)
+	}
+	if info, err := os.Stat(first.Dir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("lease dir: %v %v", info, err)
+	}
+	second, reason, err := fake.Acquire(context.Background(), "op2")
+	if err != nil || reason != TestTmpdirReasonMounted {
+		t.Fatalf("second acquire reason=%q err=%v", reason, err)
+	}
+	if calls := fake.callList(); calls != "create" {
+		t.Fatalf("volume calls %q, want one create", calls)
+	}
+	// Over the reclaim size, but another lease still holds the volume.
+	fake.resident = 200 << 20
+	reclaim, err := second.Release(false)
+	if err != nil || reclaim.Ran || reclaim.Reason() != "" {
+		t.Fatalf("release with a lease still held: %+v %v", reclaim, err)
+	}
+	if _, err := os.Stat(second.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("released lease dir still exists: %v", err)
+	}
+	reclaim, err = first.Release(false)
+	if err != nil || !reclaim.Ran || !reclaim.Detached || reclaim.ResidentMB != 200 || reclaim.Reason() != TestVolumeReclaimOverCap {
+		t.Fatalf("last release: %+v %v", reclaim, err)
+	}
+	if calls := fake.callList(); calls != "create,detach" {
+		t.Fatalf("volume calls %q", calls)
+	}
+	// The next lease creates a new RAM disk; a small one is kept.
+	third, reason, err := fake.Acquire(context.Background(), "op3")
+	if err != nil || reason != TestTmpdirReasonCreated {
+		t.Fatalf("acquire after reclaim reason=%q err=%v", reason, err)
+	}
+	fake.resident = 100 << 20
+	if reclaim, err := third.Release(false); err != nil || !reclaim.Ran || reclaim.Detached || reclaim.Reason() != TestVolumeReclaimKept {
+		t.Fatalf("a RAM disk at the cap was detached: %+v %v", reclaim, err)
+	}
+}
+
+func TestTestVolumeReclaimUnderMemoryPressureAndFailures(t *testing.T) {
+	acquire := func(t *testing.T, fake *fakeTestVolume) *TestTmpdirLease {
+		t.Helper()
+		lease, _, err := fake.Acquire(context.Background(), "op")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lease
+	}
+	t.Run("memory pressure detaches a small disk", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.resident = 1 << 20
+		reclaim, err := acquire(t, fake).Release(true)
+		if err != nil || !reclaim.Detached || reclaim.Reason() != TestVolumeReclaimMemoryPressure {
+			t.Fatalf("%+v %v", reclaim, err)
+		}
+	})
+	t.Run("unknown size is kept", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.residentErr = errors.New("no process")
+		reclaim, err := acquire(t, fake).Release(false)
+		if err == nil || reclaim.Detached || reclaim.Reason() != TestVolumeReclaimKept {
+			t.Fatalf("%+v %v", reclaim, err)
+		}
+	})
+	t.Run("unknown size under memory pressure is detached", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.residentErr = errors.New("no process")
+		reclaim, _ := acquire(t, fake).Release(true)
+		if !reclaim.Detached || reclaim.Reason() != TestVolumeReclaimMemoryPressure {
+			t.Fatalf("%+v", reclaim)
+		}
+	})
+	t.Run("detach failure", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.resident = 200 << 20
+		fake.detachErr = errors.New("resource busy")
+		reclaim, err := acquire(t, fake).Release(false)
+		if err == nil || reclaim.Detached || !reclaim.DetachFailed || reclaim.Reason() != TestVolumeReclaimDetachFailed {
+			t.Fatalf("%+v %v", reclaim, err)
+		}
+	})
+	t.Run("not mounted runs no reclaim", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		lease := acquire(t, fake)
+		fake.mu.Lock()
+		fake.mounted = false
+		fake.mu.Unlock()
+		reclaim, err := lease.Release(true)
+		if err != nil || reclaim.Ran || reclaim.Reason() != "" || fake.callList() != "create" {
+			t.Fatalf("%+v %v calls %q", reclaim, err, fake.callList())
+		}
+	})
+}
+
+func TestTestVolumeReclaimSweepsOnlyStaleLeaseDirs(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	lease, _, err := fake.Acquire(context.Background(), "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(fake.mountPoint(), "0123456789ab")
+	fresh := filepath.Join(fake.mountPoint(), "ba9876543210")
+	system := filepath.Join(fake.mountPoint(), ".fseventsd")
+	for _, dir := range []string{stale, fresh, system} {
+		if err := os.MkdirAll(filepath.Join(dir, "child"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, dir := range []string{stale, system} {
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reclaim, err := lease.Release(false)
+	if err != nil || reclaim.SweptDirs != 1 || reclaim.Detached || reclaim.Reason() != TestVolumeReclaimStaleDirs {
+		t.Fatalf("reclaim %+v %v", reclaim, err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale dir kept: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh dir of a killed run removed early: %v", err)
+	}
+	if _, err := os.Stat(system); err != nil {
+		t.Fatalf("a file system entry on the volume root was swept: %v", err)
+	}
+}
+
+func TestTestVolumeFailuresCarryClosedReasons(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.createErr = errors.New("no memory")
+		if _, reason, err := fake.Acquire(context.Background(), "op"); err == nil || reason != TestTmpdirReasonCreateFailed {
+			t.Fatalf("reason=%q err=%v", reason, err)
+		}
+		if fake.creates != 1 {
+			t.Fatalf("a failed create was retried %d times", fake.creates)
+		}
+	})
+	t.Run("never mounted", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.mountOnly = true
+		if _, reason, err := fake.Acquire(context.Background(), "op"); err == nil || reason != TestTmpdirReasonNotMounted {
+			t.Fatalf("reason=%q err=%v", reason, err)
+		}
+		if fake.creates != testVolumeAttempts {
+			t.Fatalf("create ran %d times, want %d", fake.creates, testVolumeAttempts)
+		}
+		// No lease directory may land on the bare mount point directory.
+		if entries, err := os.ReadDir(fake.mountPoint()); err != nil || len(entries) != 0 {
+			t.Fatalf("lease dir on an unmounted mount point: %v %v", entries, err)
+		}
+	})
+	t.Run("lock timeout", func(t *testing.T) {
+		fake := newFakeTestVolume(t)
+		fake.LockTimeout = 100 * time.Millisecond
+		if err := os.MkdirAll(fake.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		holder, err := os.OpenFile(fake.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Close()
+		if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		if _, reason, err := fake.Acquire(context.Background(), "op"); err == nil || reason != TestTmpdirReasonLockTimeout {
+			t.Fatalf("reason=%q err=%v", reason, err)
+		}
+		if waited := time.Since(started); waited > 2*time.Second {
+			t.Fatalf("lock wait %s ignored the timeout", waited)
+		}
+	})
+}
+
+func TestTestVolumeRefusesALinkedMountPoint(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	target := t.TempDir()
+	if err := os.Symlink(target, fake.MountPoint); err != nil {
+		t.Fatal(err)
+	}
+	if _, reason, err := fake.Acquire(context.Background(), "op"); err == nil || reason != TestTmpdirReasonUnsafeMount {
+		t.Fatalf("reason=%q err=%v", reason, err)
+	}
+	if calls := fake.callList(); calls != "" {
+		t.Fatalf("the volume was touched on an unsafe mount point: %q", calls)
+	}
+}
+
+func TestLeaseNameIsShort(t *testing.T) {
+	id := strings.Repeat("ab", 16)
+	if got := leaseName(id); got != "abababababab" || !leaseDirName.MatchString(got) {
+		t.Fatalf("lease name %q", got)
+	}
+	// The default lease path stays shorter than the macOS user TMPDIR.
+	if path := filepath.Join("/private/tmp/pressure-tests-501", leaseName(id)); len(path) > len("/var/folders/zz/abcdefghijklmnopqrstuvwx0000gn/T/") {
+		t.Fatalf("lease path %q is longer than the system TMPDIR", path)
+	}
+}
+
+func TestPrepareTestTmpdirPointsTMPDIRAtTheLease(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	var reports []TestTmpdirReport
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, func(report TestTmpdirReport) {
+		reports = append(reports, report)
+	})
+	base := []string{"HOME=/h", "TMPDIR=/private/tmp/"}
+	var stderr bytes.Buffer
+	setup := prepareTestTmpdir(coordinator, WorkClassTest, "op", base, &stderr)
+	tmpdir, _ := environValue(setup.environment, "TMPDIR")
+	if setup.placement != TestTmpdirIsolated || setup.reason != TestTmpdirReasonCreated || tmpdir != filepath.Join(fake.mountPoint(), "op") {
+		t.Fatalf("setup %+v TMPDIR=%q", setup, tmpdir)
+	}
+	joined := strings.Join(setup.environment, "\n")
+	if strings.Count(joined, "TMPDIR=") != 2 || !strings.Contains(joined, "GOTMPDIR=/private/tmp/") {
+		t.Fatalf("want one TMPDIR and GOTMPDIR on the caller's temp directory: %v", setup.environment)
+	}
+	setup.release(coordinator, &stderr)
+	if len(reports) != 2 || reports[0].Action != TestTmpdirActionLease || reports[0].Placement != TestTmpdirIsolated ||
+		reports[1].Action != TestTmpdirActionReclaim || reports[1].Reason != TestVolumeReclaimKept {
+		t.Fatalf("reports %+v", reports)
+	}
+
+	// A caller TMPDIR is kept and the volume is not touched.
+	fake2 := newFakeTestVolume(t)
+	coordinator.TestVolume = fake2.TestVolume
+	callerEnv := []string{"TMPDIR=/Users/me/tmp"}
+	setup = prepareTestTmpdir(coordinator, WorkClassTest, "op", callerEnv, &stderr)
+	if setup.placement != TestTmpdirCaller || setup.lease != nil || fake2.callList() != "" {
+		t.Fatalf("caller setup %+v calls %q", setup, fake2.callList())
+	}
+
+	// A failing volume never blocks the run.
+	fake3 := newFakeTestVolume(t)
+	fake3.createErr = errors.New("no memory")
+	coordinator.TestVolume = fake3.TestVolume
+	stderr.Reset()
+	setup = prepareTestTmpdir(coordinator, WorkClassExpressTest, "op", base, &stderr)
+	if setup.placement != TestTmpdirUnavailable || setup.reason != TestTmpdirReasonCreateFailed || strings.Join(setup.environment, " ") != strings.Join(base, " ") {
+		t.Fatalf("failed setup %+v", setup)
+	}
+	if !strings.Contains(stderr.String(), "keeps the caller TMPDIR") {
+		t.Fatalf("stderr %q", stderr.String())
+	}
+	setup.release(coordinator, &stderr)
+
+	// Without a volume (tests, other systems) nothing is recorded.
+	coordinator.TestVolume = nil
+	setup = prepareTestTmpdir(coordinator, WorkClassTest, "op", base, &stderr)
+	if setup.placement != "" || setup.reason != "" {
+		t.Fatalf("no-volume setup %+v", setup)
+	}
+	for _, report := range reports {
+		if report.Action == TestTmpdirActionLease && !validTestTmpdirPlacement(string(report.Placement), report.Reason) {
+			t.Fatalf("report outside the vocabulary: %+v", report)
+		}
+	}
+}
+
+func TestIsolatedTestEnvironmentKeepsGoBuildFilesOnTheCallerVolume(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		environ []string
+		want    string
+	}{
+		{"user temp", []string{"TMPDIR=/var/folders/aa/bb/T/"}, "/var/folders/aa/bb/T/"},
+		{"unset TMPDIR", nil, "/tmp"},
+		{"caller GOTMPDIR kept", []string{"TMPDIR=/tmp", "GOTMPDIR=/Volumes/build"}, "/Volumes/build"},
+		{"empty GOTMPDIR replaced", []string{"TMPDIR=/private/tmp", "GOTMPDIR="}, "/private/tmp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			environment := isolatedTestEnvironment(tc.environ, "/private/tmp/pressure-tests-501/0123456789ab")
+			if got, _ := environValue(environment, "GOTMPDIR"); got != tc.want {
+				t.Fatalf("GOTMPDIR %q, want %q", got, tc.want)
+			}
+			if got, _ := environValue(environment, "TMPDIR"); got != "/private/tmp/pressure-tests-501/0123456789ab" {
+				t.Fatalf("TMPDIR %q", got)
+			}
+			if strings.Count(strings.Join(environment, "\n"), "GOTMPDIR=") != 1 {
+				t.Fatalf("GOTMPDIR set twice: %v", environment)
+			}
+		})
+	}
+}
+
+func TestPrepareTestTmpdirStepsAsideUnderMemoryPressure(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	var reports []TestTmpdirReport
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, func(report TestTmpdirReport) {
+		reports = append(reports, report)
+	})
+	now := time.Now()
+	coordinator.Now = func() time.Time { return now }
+	store := NewTelemetryStore(coordinator.Dir)
+	base := []string{"TMPDIR=/private/tmp/"}
+	var stderr bytes.Buffer
+
+	// A stale latched sample does not count.
+	if err := store.WriteLatest(Snapshot{Timestamp: now.Add(-headroomSampleTTL - time.Second), SwapThrashLatched: true}); err != nil {
+		t.Fatal(err)
+	}
+	first := prepareTestTmpdir(coordinator, WorkClassTest, "op1", base, &stderr)
+	if first.placement != TestTmpdirIsolated {
+		t.Fatalf("stale sample moved the run: %+v", first)
+	}
+
+	// A fresh latched sample keeps new runs off the RAM disk and makes the
+	// last lease out detach it.
+	if err := store.WriteLatest(Snapshot{Timestamp: now, SwapThrashLatched: true}); err != nil {
+		t.Fatal(err)
+	}
+	setup := prepareTestTmpdir(coordinator, WorkClassTest, "op2", base, &stderr)
+	if setup.placement != TestTmpdirUnavailable || setup.reason != TestTmpdirReasonMemoryPressure || setup.lease != nil ||
+		strings.Join(setup.environment, " ") != strings.Join(base, " ") {
+		t.Fatalf("pressed setup %+v", setup)
+	}
+	fake.resident = 1 << 20
+	first.release(coordinator, &stderr)
+	if calls := fake.callList(); calls != "create,detach" {
+		t.Fatalf("volume calls %q", calls)
+	}
+	last := reports[len(reports)-1]
+	if last.Action != TestTmpdirActionReclaim || last.Reason != TestVolumeReclaimMemoryPressure || !last.Detached {
+		t.Fatalf("reclaim report %+v", last)
+	}
+
+	// The latch clears: runs use the RAM disk again.
+	if err := store.WriteLatest(Snapshot{Timestamp: now}); err != nil {
+		t.Fatal(err)
+	}
+	setup = prepareTestTmpdir(coordinator, WorkClassTest, "op3", base, &stderr)
+	if setup.placement != TestTmpdirIsolated || setup.reason != TestTmpdirReasonCreated {
+		t.Fatalf("after the latch cleared %+v", setup)
+	}
+	setup.release(coordinator, &stderr)
+}
+
+func TestRunWorkCommandGivesTestLeasesTheVolume(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	var reports []TestTmpdirReport
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, func(report TestTmpdirReport) {
+		reports = append(reports, report)
+	})
+	t.Setenv("TMPDIR", "/private/tmp")
+	// An empty GOTMPDIR counts as unset, so a GOTMPDIR set by the caller of
+	// the test (a gate, for example) does not change the result.
+	t.Setenv("GOTMPDIR", "")
+	t.Setenv(TestTmpdirEnv, "")
+	t.Setenv(WorkOperationEnv, "")
+	var stdout, stderr bytes.Buffer
+	code, err := RunWorkCommand(coordinator,
+		WorkRunOptions{Class: WorkClassTest, Wait: testWaitNotUnderTest, Command: []string{"/bin/sh", "-c", `printf "%s|%s" "$TMPDIR" "$GOTMPDIR"; [ -d "$TMPDIR" ] && touch "$TMPDIR/left-behind"`}},
+		func() Admission { return Admission{Allowed: true, Level: LevelNormal} }, time.Millisecond,
+		WorkRunStreams{Stdout: &stdout, Stderr: &stderr, CommandFactory: func(target string, args []string) (*exec.Cmd, io.WriteCloser, error) {
+			return exec.Command(target, args...), nil, nil
+		}})
+	if code != 0 || err != nil {
+		t.Fatalf("code=%d err=%v stderr=%q", code, err, stderr.String())
+	}
+	childTmpdir, childGoTmpdir, _ := strings.Cut(stdout.String(), "|")
+	if !strings.HasPrefix(childTmpdir, fake.mountPoint()+string(filepath.Separator)) {
+		t.Fatalf("child TMPDIR %q is not a lease dir under %q", childTmpdir, fake.mountPoint())
+	}
+	if childGoTmpdir != "/private/tmp" {
+		t.Fatalf("child GOTMPDIR %q is not the caller TMPDIR", childGoTmpdir)
+	}
+	if _, err := os.Stat(childTmpdir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lease dir outlived the run: %v", err)
+	}
+	events, err := NewWorkEventStore(coordinator.Dir).Read(WorkEventFilter{Event: WorkEventStarted})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("started events %d err %v", len(events), err)
+	}
+	if events[0].TmpdirPlacement != string(TestTmpdirIsolated) || events[0].TmpdirReason != TestTmpdirReasonCreated {
+		t.Fatalf("started event tmpdir %q/%q", events[0].TmpdirPlacement, events[0].TmpdirReason)
+	}
+	if len(reports) != 2 || reports[0].Placement != TestTmpdirIsolated || reports[1].Reason != TestVolumeReclaimKept {
+		t.Fatalf("reports %+v", reports)
+	}
+
+	// A build lease keeps TMPDIR and records no placement.
+	stdout.Reset()
+	code, err = RunWorkCommand(coordinator,
+		WorkRunOptions{Class: WorkClassBuild, Wait: testWaitNotUnderTest, Command: []string{"/bin/sh", "-c", `printf %s "$TMPDIR"`}},
+		func() Admission { return Admission{Allowed: true, Level: LevelNormal} }, time.Millisecond,
+		WorkRunStreams{Stdout: &stdout, Stderr: &stderr, CommandFactory: func(target string, args []string) (*exec.Cmd, io.WriteCloser, error) {
+			return exec.Command(target, args...), nil, nil
+		}})
+	if code != 0 || err != nil || stdout.String() != "/private/tmp" {
+		t.Fatalf("build run code=%d err=%v TMPDIR=%q", code, err, stdout.String())
+	}
+	events, _ = NewWorkEventStore(coordinator.Dir).Read(WorkEventFilter{Event: WorkEventStarted, Class: WorkClassBuild})
+	if len(events) != 1 || events[0].TmpdirPlacement != "" {
+		t.Fatalf("build started events %+v", events)
+	}
+}
+
+func TestWorkEventTmpdirVocabulary(t *testing.T) {
+	for _, tc := range []struct {
+		placement, reason string
+		ok                bool
+	}{
+		{"", "", true},
+		{"isolated", "mounted", true},
+		{"isolated", "created", true},
+		{"caller", "caller_tmpdir", true},
+		{"off", "env", true},
+		{"unavailable", "lock_timeout", true},
+		{"unavailable", "memory_pressure", true},
+		{"isolated", "attached", false},
+		{"unavailable", "attach_failed", false},
+		{"isolated", "", false},
+		{"", "mounted", false},
+		{"caller", "mounted", false},
+		{"ramdisk", "mounted", false},
+		{"unavailable", "/Users/me/tmp", false},
+	} {
+		if got := validTestTmpdirPlacement(tc.placement, tc.reason); got != tc.ok {
+			t.Fatalf("%q/%q valid=%v, want %v", tc.placement, tc.reason, got, tc.ok)
+		}
+	}
+	event := WorkEvent{SchemaVersion: WorkEventSchemaVersion, Timestamp: time.Now(), EventID: strings.Repeat("a", 32), OperationID: strings.Repeat("b", 32),
+		LeaseID: strings.Repeat("c", 32), Event: WorkEventStarted, Class: WorkClassTest, Weight: 1, TmpdirPlacement: "isolated", TmpdirReason: "caller_tmpdir"}
+	if err := event.Validate(); err == nil {
+		t.Fatal("a reason from another placement passed validation")
+	}
+	event.TmpdirReason = "mounted"
+	if err := event.Validate(); err != nil {
+		t.Fatalf("valid placement refused: %v", err)
+	}
+}
+
+func TestWorkLimitsTestTmpdirValidation(t *testing.T) {
+	policy := DefaultPolicy(16384)
+	for _, mode := range []string{"", TestTmpdirModeVolume, TestTmpdirModeInherit} {
+		policy.WorkLimits.TestTmpdir = mode
+		if err := policy.Validate(); err != nil {
+			t.Fatalf("mode %q refused: %v", mode, err)
+		}
+	}
+	policy.WorkLimits.TestTmpdir = "ramdisk"
+	if err := policy.Validate(); err == nil || !strings.Contains(err.Error(), "test_tmpdir") {
+		t.Fatalf("unknown mode accepted: %v", err)
+	}
+}
+
+const testDiskImagesPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>framework</key>
+	<string>1.0</string>
+	<key>images</key>
+	<array>
+		<dict>
+			<key>hdid-pid</key>
+			<integer>111</integer>
+			<key>image-path</key>
+			<string>/Users/me/disk.sparseimage</string>
+			<key>removable</key>
+			<true/>
+			<key>system-entities</key>
+			<array>
+				<dict>
+					<key>content-hint</key>
+					<string>41504653-0000-11AA-AA11-00306543ECAC</string>
+					<key>dev-entry</key>
+					<string>/dev/disk5s1</string>
+					<key>mount-point</key>
+					<string>/private/tmp/pressure-tests-501</string>
+				</dict>
+			</array>
+		</dict>
+		<dict>
+			<key>autodiskmount</key>
+			<false/>
+			<key>blockcount</key>
+			<integer>16777216</integer>
+			<key>hdid-pid</key>
+			<integer>222</integer>
+			<key>image-path</key>
+			<string>ram://16777216</string>
+			<key>system-entities</key>
+			<array>
+				<dict>
+					<key>content-hint</key>
+					<string></string>
+					<key>dev-entry</key>
+					<string>/dev/disk17</string>
+				</dict>
+				<dict>
+					<key>content-hint</key>
+					<string>EF57347C-0000-11AA-AA11-00306543ECAC</string>
+					<key>dev-entry</key>
+					<string>/dev/disk18</string>
+				</dict>
+				<dict>
+					<key>content-hint</key>
+					<string>41504653-0000-11AA-AA11-00306543ECAC</string>
+					<key>dev-entry</key>
+					<string>/dev/disk18s1</string>
+					<key>mount-point</key>
+					<string>/private/tmp/pressure-tests-502</string>
+				</dict>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
+`
+
+func TestParseDiskImagesFindsTheRAMDiskVolumeAndServer(t *testing.T) {
+	images, err := parseDiskImages([]byte(testDiskImagesPlist))
+	if err != nil || len(images) != 2 {
+		t.Fatalf("images %+v err %v", images, err)
+	}
+	if images[1].ImagePath != "ram://16777216" || images[1].PID != 222 || len(images[1].Entities) != 3 {
+		t.Fatalf("RAM disk image %+v", images[1])
+	}
+	if got := apfsVolumeOn(images, "/dev/disk17"); got != "/dev/disk18s1" {
+		t.Fatalf("APFS volume on the RAM disk %q", got)
+	}
+	// A disk image is never taken for the RAM disk, even with an APFS
+	// volume or at the mount point.
+	if got := apfsVolumeOn(images, "/dev/disk5s1"); got != "" {
+		t.Fatalf("APFS volume of a disk image %q", got)
+	}
+	if got := ramDiskServer(images, "/private/tmp/pressure-tests-501"); got != 0 {
+		t.Fatalf("server of a disk image mount %d", got)
+	}
+	if got := ramDiskServer(images, "/private/tmp/pressure-tests-502"); got != 222 {
+		t.Fatalf("RAM disk server %d", got)
+	}
+	if got := apfsVolumeOn(images, "/dev/disk99"); got != "" {
+		t.Fatalf("volume of an unknown device %q", got)
+	}
+	for _, bad := range []string{
+		"",
+		"<plist><array><string>x</string></array></plist>",
+		"<plist><dict><key>images</key><array><dict><key>hdid-pid</key><integer>x</integer></dict></array></dict></plist>",
+		"<plist><dict><key>a</key>",
+	} {
+		if _, err := parseDiskImages([]byte(bad)); err == nil {
+			t.Fatalf("malformed list accepted: %q", bad)
+		}
+	}
+}
+
+func TestTestVolumeReclaimReasons(t *testing.T) {
+	for _, tc := range []struct {
+		reclaim TestVolumeReclaim
+		want    string
+	}{
+		{TestVolumeReclaim{}, ""},
+		{TestVolumeReclaim{Ran: true}, TestVolumeReclaimKept},
+		{TestVolumeReclaim{Ran: true, SweptDirs: 2}, TestVolumeReclaimStaleDirs},
+		{TestVolumeReclaim{Ran: true, SweptDirs: 2, Detached: true}, TestVolumeReclaimOverCap},
+		{TestVolumeReclaim{Ran: true, MemoryPressure: true}, TestVolumeReclaimKept},
+		{TestVolumeReclaim{Ran: true, MemoryPressure: true, Detached: true}, TestVolumeReclaimMemoryPressure},
+		{TestVolumeReclaim{Ran: true, MemoryPressure: true, DetachFailed: true}, TestVolumeReclaimDetachFailed},
+	} {
+		if got := tc.reclaim.Reason(); got != tc.want {
+			t.Fatalf("%+v reason %q, want %q", tc.reclaim, got, tc.want)
+		}
+	}
+}

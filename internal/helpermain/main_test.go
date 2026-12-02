@@ -75,3 +75,27 @@ func TestRunWorkCommandReportsOwnUsageError(t *testing.T) {
 		t.Fatalf("report=%+v ok=%v err=%v", report, ok, err)
 	}
 }
+
+func TestTestTmpdirAttrsAreClosedAndPerAction(t *testing.T) {
+	lease := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
+		Action: sessionpressure.TestTmpdirActionLease, Placement: sessionpressure.TestTmpdirIsolated,
+		Reason: sessionpressure.TestTmpdirReasonCreated, SetupMilliseconds: 650,
+	})
+	if len(lease) != 4 || lease["placement"] != "isolated" || lease["reason"] != "created" || lease["setup_ms"] != int64(650) {
+		t.Fatalf("lease attrs %v", lease)
+	}
+	reclaim := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
+		Action: sessionpressure.TestTmpdirActionReclaim, Reason: sessionpressure.TestVolumeReclaimOverCap,
+		ResidentMB: 1500, SweptDirs: 2, Detached: true,
+	})
+	if len(reclaim) != 5 || reclaim["resident_mb"] != int64(1500) || reclaim["swept_dirs"] != 2 || reclaim["detached"] != true {
+		t.Fatalf("reclaim attrs %v", reclaim)
+	}
+	for _, attrs := range []map[string]any{lease, reclaim} {
+		for key, value := range attrs {
+			if text, ok := value.(string); ok && strings.ContainsAny(text, "/=") {
+				t.Fatalf("attr %s carries a path or a value: %q", key, text)
+			}
+		}
+	}
+}

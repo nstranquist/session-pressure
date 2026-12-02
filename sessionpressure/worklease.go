@@ -431,6 +431,12 @@ type WorkCoordinator struct {
 	// lease; this check closes the window in which concurrent starts all see
 	// the same headroom, now that no unit cap bounds them.
 	ResourceFit bool
+	// TestVolume gives test leases TMPDIR on their own volume
+	// (test_tmpdir.go). Nil leaves TMPDIR as the caller set it.
+	// TestTmpdirNotifier receives each placement and reclaim for product
+	// telemetry; nil skips the export.
+	TestVolume         *TestVolume
+	TestTmpdirNotifier func(TestTmpdirReport)
 }
 
 func NewWorkCoordinator(dir string, limits WorkLimits) *WorkCoordinator {
