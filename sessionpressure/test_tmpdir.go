@@ -17,11 +17,11 @@ import (
 )
 
 // Test leases get TMPDIR on a volume of their own, an APFS RAM disk
-// (test_volume_darwin.go). Many test processes that create, sync and delete
-// fresh SQLite files at once stall the commits of the file system they write
-// to, and every other writer on that file system waits, the agent stores
-// included. A separate volume keeps that churn off the volume that holds the
-// stores. The volume is a RAM disk, so syncs on it do not wait for storage.
+// (test_volume_darwin.go). The mac-resource-headroom-v4 rule holds new work
+// during the fsync stalls seen under many test processes that create, sync
+// and delete fresh SQLite files at once. A separate volume keeps that churn
+// off the volume that holds the agent stores. The volume is a RAM disk, so
+// syncs on it do not wait for storage.
 //
 // Files on it last one lease: the lease directory goes away when the lease
 // ends. The RAM disk keeps the memory of the most data it held at once, so
@@ -113,8 +113,8 @@ type TestTmpdirReport struct {
 
 const (
 	testVolumeName = "session-pressure-tests"
-	// testVolumeLeaseIDLen keeps lease paths short: macOS limits a Unix
-	// socket path to the size of sun_path, and tests bind sockets in TMPDIR.
+	// testVolumeLeaseIDLen keeps lease paths short: a Unix socket path must
+	// fit in sun_path, and tests bind sockets in TMPDIR.
 	testVolumeLeaseIDLen = 12
 	testVolumeLockPoll   = 25 * time.Millisecond
 	testVolumeAttempts   = 3

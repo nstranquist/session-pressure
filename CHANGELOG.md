@@ -7,7 +7,7 @@
   directory of its own on an APFS RAM disk (mount point in `/private/tmp`,
   lease paths shorter than the system `TMPDIR` so Unix socket paths still
   fit). Test temp files then no longer share file system commits with the
-  agent stores, which removes the cause of the fsync stalls that the
+  agent stores. This is for the fsync stalls that the
   `mac-resource-headroom-v4` rule could only hold new work against.
   `GOTMPDIR` stays on the caller's temp directory unless the caller set it,
   so the go command's build files stay out of memory. The directory is

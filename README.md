@@ -164,8 +164,7 @@ derate's part. If `swap_derate.verdict` is `over_budget`, loosen in
 On macOS, `work run --class test` and `--class express-test` point the
 command's `TMPDIR` at a directory of its own on an APFS RAM disk mounted in
 `/private/tmp`. Test temp files then do not share file system commits with
-the agent stores, so a burst of tests that create and sync fresh SQLite files
-cannot stall every other writer. The directory is removed when the run ends.
+the agent stores. The directory is removed when the run ends.
 `GOTMPDIR` stays on the caller's temp directory, unless the caller set it, so
 the go command's build files do not take memory.
 
