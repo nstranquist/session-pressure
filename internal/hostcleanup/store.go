@@ -3,10 +3,12 @@ package hostcleanup
 import (
 	"bufio"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,11 +18,15 @@ import (
 	"github.com/nstranquist/session-pressure/internal/atomicfile"
 	"github.com/nstranquist/session-pressure/internal/filelock"
 	"github.com/nstranquist/session-pressure/sessionpressure"
+	_ "modernc.org/sqlite"
 )
 
 func PolicyPath(dir string) string  { return filepath.Join(dir, "cleanup-policy.json") }
 func ClaimsDir(dir string) string   { return filepath.Join(dir, "resource-claims") }
 func ActionsPath(dir string) string { return filepath.Join(dir, "resource-cleanup-actions.jsonl") }
+func ActionsSQLitePath(dir string) string {
+	return filepath.Join(dir, "resource-cleanup-actions.sqlite")
+}
 
 func claimsLockPath(dir string) string { return filepath.Join(dir, "resource-claims-state") }
 
@@ -301,65 +307,107 @@ func readClaim(path string, now time.Time) (Claim, error) {
 	return claim, nil
 }
 
-func appendAction(dir string, action Action) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+func openActionsSQLite(path string, readOnly bool) (*sql.DB, error) {
+	if !readOnly {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
 	}
-	path := ActionsPath(dir)
-	unlock, err := filelock.Acquire(path, 5*time.Second)
+	query := url.Values{}
+	query.Add("_pragma", "busy_timeout(5000)")
+	if readOnly {
+		query.Set("mode", "ro")
+	} else {
+		query.Add("_pragma", "journal_mode(WAL)")
+		query.Add("_pragma", "synchronous(FULL)")
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer unlock()
+	db.SetMaxOpenConns(1)
+	if !readOnly {
+		if _, err := db.Exec(`
+			CREATE TABLE IF NOT EXISTS cleanup_actions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				raw_json TEXT NOT NULL
+			);
+		`); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		_ = os.Chmod(path, 0o600)
+	}
+	return db, nil
+}
+
+func appendAction(dir string, action Action) error {
 	body, err := json.Marshal(action)
 	if err != nil {
 		return err
 	}
-	body = append(body, '\n')
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	db, err := openActionsSQLite(ActionsSQLitePath(dir), false)
 	if err != nil {
 		return err
 	}
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if _, err := file.Write(body); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	return file.Close()
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO cleanup_actions (raw_json) VALUES (?)`, string(body))
+	return err
 }
 
 func ReadActions(dir string, limit int) ([]Action, error) {
-	path := ActionsPath(dir)
-	file, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []Action{}, nil
-		}
-		return nil, err
-	}
-	defer file.Close()
 	rows := make([]Action, 0)
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 4096), 1<<20)
-	for scanner.Scan() {
-		var action Action
-		if err := json.Unmarshal(scanner.Bytes(), &action); err != nil {
-			return nil, fmt.Errorf("parse cleanup action ledger: %w", err)
+	if file, err := os.Open(ActionsPath(dir)); err == nil {
+		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 4096), 1<<20)
+		for scanner.Scan() {
+			var action Action
+			if err := json.Unmarshal(scanner.Bytes(), &action); err != nil {
+				_ = file.Close()
+				return nil, fmt.Errorf("parse cleanup action ledger: %w", err)
+			}
+			if action.SchemaVersion != SchemaVersion || action.ID == "" || action.Timestamp.IsZero() {
+				_ = file.Close()
+				return nil, fmt.Errorf("cleanup action ledger contains an invalid row")
+			}
+			rows = append(rows, action)
 		}
-		if action.SchemaVersion != SchemaVersion || action.ID == "" || action.Timestamp.IsZero() {
-			return nil, fmt.Errorf("cleanup action ledger contains an invalid row")
+		scanErr := scanner.Err()
+		_ = file.Close()
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		rows = append(rows, action)
-	}
-	if err := scanner.Err(); err != nil {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	if _, err := os.Stat(ActionsSQLitePath(dir)); err == nil {
+		db, err := openActionsSQLite(ActionsSQLitePath(dir), true)
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		qRows, err := db.Query(`SELECT raw_json FROM cleanup_actions ORDER BY id ASC`)
+		if err != nil {
+			return nil, err
+		}
+		defer qRows.Close()
+		for qRows.Next() {
+			var raw string
+			if err := qRows.Scan(&raw); err != nil {
+				return nil, err
+			}
+			var action Action
+			if err := json.Unmarshal([]byte(raw), &action); err != nil {
+				return nil, fmt.Errorf("parse cleanup action sqlite ledger: %w", err)
+			}
+			if action.SchemaVersion != SchemaVersion || action.ID == "" || action.Timestamp.IsZero() {
+				return nil, fmt.Errorf("cleanup action sqlite ledger contains an invalid row")
+			}
+			rows = append(rows, action)
+		}
+		if err := qRows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if limit > 0 && len(rows) > limit {
 		rows = rows[len(rows)-limit:]

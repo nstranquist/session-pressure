@@ -2,9 +2,11 @@ package sessionpressure
 
 import (
 	"bufio"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/jsonl"
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -130,6 +133,46 @@ func (store *DiskWriteStore) dayPath(at time.Time) string {
 	return filepath.Join(store.Dir, "disk-writes-"+at.Local().Format("20060102")+".jsonl")
 }
 
+func (store *DiskWriteStore) sqlitePath() string {
+	return filepath.Join(store.Dir, "disk-writes.sqlite")
+}
+
+func openDiskWriteSQLite(path string, readOnly bool) (*sql.DB, error) {
+	if !readOnly {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	query := url.Values{}
+	query.Add("_pragma", "busy_timeout(5000)")
+	if readOnly {
+		query.Set("mode", "ro")
+	} else {
+		query.Add("_pragma", "journal_mode(WAL)")
+		query.Add("_pragma", "synchronous(NORMAL)")
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if !readOnly {
+		if _, err := db.Exec(`
+			CREATE TABLE IF NOT EXISTS disk_write_records (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				hour_ns INTEGER NOT NULL,
+				raw_json TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_disk_write_records_hour ON disk_write_records(hour_ns);
+		`); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		_ = os.Chmod(path, 0o600)
+	}
+	return db, nil
+}
+
 func (store *DiskWriteStore) alertStatePath() string {
 	return filepath.Join(store.Dir, diskWriteAlertStateFile)
 }
@@ -220,7 +263,13 @@ func (store *DiskWriteStore) appendRecord(record diskWriteHistoryRecord) error {
 	if err != nil {
 		return err
 	}
-	return jsonl.AppendLine(store.dayPath(record.Hour), body, 0o600)
+	db, err := openDiskWriteSQLite(store.sqlitePath(), false)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO disk_write_records (hour_ns, raw_json) VALUES (?, ?)`, record.Hour.UTC().UnixNano(), string(body))
+	return err
 }
 
 func (store *DiskWriteStore) writeCheckpoint(record diskWriteHistoryRecord) error {
@@ -313,6 +362,28 @@ func (store *DiskWriteStore) loadRecords(since time.Time) ([]diskWriteHistoryRec
 		if scanErr != nil {
 			return nil, scanErr
 		}
+	}
+	if _, statErr := os.Stat(store.sqlitePath()); statErr == nil {
+		db, openErr := openDiskWriteSQLite(store.sqlitePath(), true)
+		if openErr != nil {
+			return nil, openErr
+		}
+		rows, qErr := db.Query(`SELECT raw_json FROM disk_write_records WHERE hour_ns >= ? ORDER BY id ASC`, since.UTC().UnixNano())
+		if qErr == nil {
+			for rows.Next() {
+				var raw string
+				if rows.Scan(&raw) != nil {
+					continue
+				}
+				var record diskWriteHistoryRecord
+				if json.Unmarshal([]byte(raw), &record) != nil || record.SchemaVersion != 1 || record.ModelVersion != diskWriteModelVersion || record.Hour.Before(since) {
+					continue
+				}
+				records = append(records, record)
+			}
+			_ = rows.Close()
+		}
+		_ = db.Close()
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].Hour.Before(records[j].Hour) })
 	return records, nil

@@ -500,12 +500,18 @@ func TestDiskWriteHistoryIsBoundedAndReadsCompactPoints(t *testing.T) {
 	if err := store.appendRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(store.dayPath(hour))
+	db, err := openDiskWriteSQLite(store.sqlitePath(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Size() > maxDiskWriteHistoryRecordBytes+1 {
-		t.Fatalf("history row size=%d exceeds ceiling", info.Size())
+	var raw string
+	err = db.QueryRow(`SELECT raw_json FROM disk_write_records ORDER BY id DESC LIMIT 1`).Scan(&raw)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > maxDiskWriteHistoryRecordBytes {
+		t.Fatalf("history row size=%d exceeds ceiling", len(raw))
 	}
 	points, available, err := store.ReadHistory(20, hour.Add(-time.Hour))
 	if err != nil || available != 1 || len(points) != 1 || points[0].SampleCount != 240 || points[0].BytesWritten != 1<<30 {
@@ -600,12 +606,18 @@ func TestDiskWriteCheckpointOverwritesAndResumesWithoutDuplicateHistory(t *testi
 	if _, err := os.Stat(store.checkpointPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("completed flush did not remove checkpoint: %v", err)
 	}
-	body, err := os.ReadFile(store.dayPath(hour))
+	db, err := openDiskWriteSQLite(store.sqlitePath(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows := strings.Count(strings.TrimSpace(string(body)), "\n") + 1; rows != 1 {
-		t.Fatalf("completed history rows=%d want=1\n%s", rows, body)
+	var rows int
+	err = db.QueryRow(`SELECT COUNT(*) FROM disk_write_records`).Scan(&rows)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("completed history rows=%d want=1", rows)
 	}
 	points, available, err = store.ReadHistory(20, hour.Add(-time.Hour))
 	if err != nil || available != 1 || len(points) != 1 || points[0].BytesWritten != 25 || points[0].SampleCount != 2 {
