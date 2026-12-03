@@ -26,11 +26,11 @@ remote:
   require_visibility: PUBLIC
 gate_delegation:
   remote_pass:
-    - argv: [go, test, -count=1, -timeout, 10m, ./...]
+    - argv: [go, test, -trimpath, "-ldflags=-s -w", -vet=off, -count=1, -timeout, 10m, ./...]
       directory: .
       platforms: [linux/amd64]
       reason: Portable Go tests run on the active Linux gate runner; the Darwin-only checks below stay on the Mac.
-    - argv: [go, vet, ./...]
+    - argv: [go, vet, -trimpath, ./...]
       directory: .
       platforms: [linux/amd64]
       reason: Portable static analysis runs on the active Linux gate runner; it does not cover Darwin-only files.
@@ -42,14 +42,14 @@ verification:
     - id: go-tests
       adapter: go
       command:
-        argv: [go, test, -count=1, -timeout, 10m, ./...]
+        argv: [go, test, -trimpath, "-ldflags=-s -w", -vet=off, -count=1, -timeout, 10m, ./...]
         directory: .
         timeout_ms: 900000
       platforms: [linux/amd64]
     - id: go-vet
       adapter: go
       command:
-        argv: [go, vet, ./...]
+        argv: [go, vet, -trimpath, ./...]
         directory: .
         timeout_ms: 900000
       platforms: [linux/amd64]
@@ -64,7 +64,7 @@ verification:
     - id: darwin-sessionpressure-tests
       adapter: go
       command:
-        argv: [go, test, -short, -count=1, -timeout, 15m, .]
+        argv: [go, test, -trimpath, "-ldflags=-s -w", -short, -count=1, -timeout, 15m, .]
         directory: sessionpressure
         timeout_ms: 1200000
       platforms: [darwin/arm64]
@@ -72,7 +72,7 @@ verification:
     - id: darwin-helpermain-tests
       adapter: go
       command:
-        argv: [go, test, -count=1, .]
+        argv: [go, test, -trimpath, "-ldflags=-s -w", -count=1, .]
         directory: internal/helpermain
         timeout_ms: 300000
       platforms: [darwin/arm64]
