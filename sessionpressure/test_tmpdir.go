@@ -129,15 +129,18 @@ const (
 	testVolumeStaleLease = 6 * time.Hour
 )
 
-// TestVolume is the RAM disk for test TMPDIRs. Dir holds the lock file.
-// MountPoint is short so that lease paths stay short. Every lease holds the
-// lock shared for its whole run; create and reclaim take it exclusive.
+// TestVolume is the volume for test TMPDIRs (a RAM disk by default on macOS,
+// or an operator-mounted static volume when Static is true). Dir holds the
+// lock file. MountPoint is short so that lease paths stay short. Every lease
+// holds the lock shared for its whole run; create and reclaim take it
+// exclusive.
 type TestVolume struct {
 	Dir          string
 	MountPoint   string
 	LockTimeout  time.Duration
 	ReclaimBytes int64
 	StaleLease   time.Duration
+	Static       bool
 	Now          func() time.Time
 	// Create makes the volume and mounts it at the mount point. Detach
 	// removes it (never by force). Mounted reports whether the volume is
@@ -147,6 +150,76 @@ type TestVolume struct {
 	Detach   func(ctx context.Context, mountPoint string) error
 	Mounted  func(mountPoint string) bool
 	Resident func(mountPoint string) (int64, error)
+}
+
+// suppressVolumeDaemons creates Spotlight (.metadata_never_index) and FSEvents
+// (.fseventsd/no_log) opt-out markers on a freshly mounted ephemeral test
+// volume so background indexers do not churn or hold memory on test temp files.
+func suppressVolumeDaemons(mountPoint string) {
+	_ = os.WriteFile(filepath.Join(mountPoint, ".metadata_never_index"), nil, 0o600)
+	fseventsDir := filepath.Join(mountPoint, ".fseventsd")
+	if os.MkdirAll(fseventsDir, 0o700) == nil {
+		_ = os.WriteFile(filepath.Join(fseventsDir, "no_log"), nil, 0o600)
+	}
+}
+
+// NewStaticTestVolume returns a TestVolume backed by a pre-mounted dedicated
+// volume (for example a dedicated physical APFS container) without ever
+// invoking hdiutil or detaching it. It fails closed if mountPoint is not on a
+// separate device from its parent directory.
+func NewStaticTestVolume(lockDir, mountPoint string) *TestVolume {
+	return &TestVolume{
+		Dir:         lockDir,
+		MountPoint:  filepath.Clean(mountPoint),
+		LockTimeout: 30 * time.Second,
+		StaleLease:  testVolumeStaleLease,
+		Static:      true,
+		Now:         time.Now,
+		Create: func(context.Context, string) error {
+			return errors.New("static test TMPDIR volume is not mounted")
+		},
+		Detach:   func(context.Context, string) error { return nil },
+		Mounted:  mountedSeparateDevice,
+		Resident: func(string) (int64, error) { return 0, nil },
+	}
+}
+
+// TestVolumeForLimits selects the pre-mounted static volume when
+// limits.TestTmpdirRoot is configured, otherwise the host default (RAM disk on
+// macOS).
+func TestVolumeForLimits(limits WorkLimits) *TestVolume {
+	if root := strings.TrimSpace(limits.TestTmpdirRoot); root != "" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return nil
+		}
+		return NewStaticTestVolume(filepath.Join(cache, "session-pressure", "test-volume"), root)
+	}
+	return DefaultTestVolume()
+}
+
+// mountedSeparateDevice reports whether path is an existing directory mounted
+// on a different device from its parent directory.
+func mountedSeparateDevice(path string) bool {
+	resolved := filepath.Clean(path)
+	if real, err := filepath.EvalSymlinks(resolved); err == nil {
+		resolved = real
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	parent := filepath.Dir(resolved)
+	if parent == resolved {
+		return false
+	}
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		return false
+	}
+	stat, ok1 := info.Sys().(*syscall.Stat_t)
+	parentStat, ok2 := parentInfo.Sys().(*syscall.Stat_t)
+	return ok1 && ok2 && stat.Dev != parentStat.Dev
 }
 
 func (volume *TestVolume) mountPoint() string { return volume.MountPoint }
@@ -331,6 +404,9 @@ func (volume *TestVolume) reclaim(memoryPressure bool) (TestVolumeReclaim, error
 		}
 		reclaim.SweptDirs++
 	}
+	if volume.Static {
+		return reclaim, errors.Join(errs...)
+	}
 	resident, err := volume.Resident(volume.mountPoint())
 	if err != nil {
 		errs = append(errs, err)
@@ -443,7 +519,7 @@ func prepareTestTmpdir(coordinator *WorkCoordinator, class WorkClass, operationI
 	}
 	setup.placement, setup.reason = placement, reason
 	report := TestTmpdirReport{Action: TestTmpdirActionLease}
-	if placement == TestTmpdirIsolated && coordinator.testVolumeMemoryPressure() {
+	if placement == TestTmpdirIsolated && !coordinator.TestVolume.Static && coordinator.testVolumeMemoryPressure() {
 		// Files on the RAM disk are memory. When memory is short they go to
 		// the caller's TMPDIR instead.
 		setup.placement, setup.reason = TestTmpdirUnavailable, TestTmpdirReasonMemoryPressure

@@ -95,6 +95,8 @@ type PressureDoctorInput struct {
 	// Optional: 24h swap-thrash derate cost. Loaded only when the latch is
 	// set or held in the window, so a calm host pays nothing for it.
 	SwapDerate *WorkSwapDerateCost
+	// Optional: read-only stuck-kernel / fseventsd wait probe.
+	KernelWait *KernelWaitReport
 }
 
 // BuildPressureDoctor composes doctor from already-loaded state (no sampling).
@@ -190,6 +192,13 @@ func BuildPressureDoctor(in PressureDoctorInput) PressureDoctor {
 	doc.Warnings = append(doc.Warnings, swapThrashDoctorWarnings(in)...)
 	doc.Warnings = append(doc.Warnings, fsyncStallDoctorWarnings(in)...)
 	doc.Warnings = append(doc.Warnings, memoryFamilyDoctorWarnings(in)...)
+	kernelDegraded := false
+	if in.KernelWait != nil && in.KernelWait.Degraded() {
+		kernelDegraded = true
+		kwWarnings, kwFixes := formatKernelWaitWarnings(*in.KernelWait)
+		doc.Warnings = append(doc.Warnings, kwWarnings...)
+		doc.Fixes = append(doc.Fixes, kwFixes...)
+	}
 	doc.SwapDerate = in.SwapDerate
 	for _, surface := range in.Coverage.Surfaces {
 		if surface.ID == "agent_identity" && surface.State == CoverageAttention {
@@ -228,8 +237,9 @@ func BuildPressureDoctor(in PressureDoctorInput) PressureDoctor {
 		doc.FrontDoor = &copied
 	}
 
-	// ok: monitor healthy and no pending recovery; observe-only is fine for ok.
-	doc.OK = health.MonitorHealthy && in.RecoveryErr == nil && !in.HasRecovery
+	// ok: monitor healthy, no pending recovery, and no wedged kernel waits;
+	// observe-only is fine for ok.
+	doc.OK = health.MonitorHealthy && in.RecoveryErr == nil && !in.HasRecovery && !kernelDegraded
 	return doc
 }
 
@@ -322,6 +332,7 @@ func LoadPressureDoctorFromDir(ctx context.Context, dir string, repoRoot string)
 		SourceRevisions: &revisions,
 		SourceLag:       &sourceLag,
 		FrontDoor:       frontdoor.Inspect(dir),
+		KernelWait:      InspectKernelWait(ctx),
 	}), nil
 }
 

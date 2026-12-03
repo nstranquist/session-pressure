@@ -125,9 +125,13 @@ func safeRemoteSourceRel(rel string) bool {
 
 // collectRemoteSources lists the closure exactly as the full upload does.
 func collectRemoteSources(modules []string, common string, scope remoteInputScope) ([]remoteSourceEntry, int64, error) {
+	return collectRemoteSourcesOverlay(modules, common, scope, nil)
+}
+
+func collectRemoteSourcesOverlay(modules []string, common string, scope remoteInputScope, overlay *remoteGoOverlay) ([]remoteSourceEntry, int64, error) {
 	var entries []remoteSourceEntry
 	var total int64
-	err := walkRemoteSources(modules, common, scope, func(rel, path string, info os.FileInfo) error {
+	err := walkRemoteSourcesOverlay(modules, common, scope, overlay, func(rel, path string, info os.FileInfo) error {
 		total += info.Size()
 		if total > remoteSourceLimit {
 			return errors.New("remote source exceeds 512MiB; narrow the module")
@@ -519,11 +523,15 @@ func saveLocalRemoteSourceBase(stateDir, key string, manifest []byte) {
 // remote command. It tries the base this Mac last sent, then the base the
 // box reports, then a full seed; any other failure is returned.
 func uploadRemoteSourcesDelta(ctx context.Context, ssh func(string) *exec.Cmd, stderr io.Writer, stateDir, host, remote, request, common string, modules []string, scope remoteInputScope) (remoteSourceUpload, error) {
+	return uploadRemoteSourcesDeltaOverlay(ctx, ssh, stderr, stateDir, host, remote, request, common, modules, scope, nil)
+}
+
+func uploadRemoteSourcesDeltaOverlay(ctx context.Context, ssh func(string) *exec.Cmd, stderr io.Writer, stateDir, host, remote, request, common string, modules []string, scope remoteInputScope, overlay *remoteGoOverlay) (remoteSourceUpload, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	scanStart := time.Now()
-	entries, _, err := collectRemoteSources(modules, common, scope)
+	entries, _, err := collectRemoteSourcesOverlay(modules, common, scope, overlay)
 	collectMS := time.Since(scanStart).Milliseconds()
 	if err != nil {
 		return remoteSourceUpload{}, err
@@ -541,7 +549,9 @@ func uploadRemoteSourcesDelta(ctx context.Context, ssh func(string) *exec.Cmd, s
 		return remoteSourceUpload{}, err
 	}
 	hashMS := time.Since(hashStarted).Milliseconds()
-	saveRemoteSourceStat(stateDir, statKey, stat)
+	if overlay == nil {
+		saveRemoteSourceStat(stateDir, statKey, stat)
+	}
 	sendStarted := time.Now()
 	send := func(mode string, base map[string]remoteSourceLine, expect string) (remoteSourceUpload, error) {
 		if err := ctx.Err(); err != nil {

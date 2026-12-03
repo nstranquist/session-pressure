@@ -490,10 +490,63 @@ func withinRemoteModule(modules []string, path string) bool {
 	return false
 }
 
+// walkRemoteSourcesOverlay visits every file in the module closure, applying
+// overlay replacements (or omitting files mapped to "") and emitting any
+// overlay-added files not present on disk. A nil overlay walks disk unchanged.
+func walkRemoteSourcesOverlay(modules []string, common string, scope remoteInputScope, overlay *remoteGoOverlay, visit func(rel, path string, info os.FileInfo) error) error {
+	var seenOverlay map[string]bool
+	if overlay != nil && len(overlay.replace) > 0 {
+		seenOverlay = make(map[string]bool, len(overlay.replace))
+	}
+	err := walkRemoteSources(modules, common, scope, func(rel, path string, info os.FileInfo) error {
+		if seenOverlay != nil {
+			slashRel := filepath.ToSlash(rel)
+			if target, ok := overlay.replace[slashRel]; ok {
+				seenOverlay[slashRel] = true
+				if target == "" {
+					return nil
+				}
+				replInfo, statErr := os.Stat(target)
+				if statErr != nil {
+					return statErr
+				}
+				return visit(rel, target, replInfo)
+			}
+		}
+		return visit(rel, path, info)
+	})
+	if err != nil {
+		return err
+	}
+	if seenOverlay != nil {
+		for _, slashRel := range overlay.sortedKeys() {
+			if seenOverlay[slashRel] {
+				continue
+			}
+			target := overlay.replace[slashRel]
+			if target == "" {
+				continue
+			}
+			replInfo, statErr := os.Stat(target)
+			if statErr != nil {
+				return statErr
+			}
+			if err := visit(filepath.FromSlash(slashRel), target, replInfo); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // remoteSourceSize returns the upload size, or an error once it passes limit.
 func remoteSourceSize(modules []string, common string, scope remoteInputScope, limit int64) (int64, error) {
+	return remoteSourceSizeOverlay(modules, common, scope, nil, limit)
+}
+
+func remoteSourceSizeOverlay(modules []string, common string, scope remoteInputScope, overlay *remoteGoOverlay, limit int64) (int64, error) {
 	var total int64
-	err := walkRemoteSources(modules, common, scope, func(_, _ string, info os.FileInfo) error {
+	err := walkRemoteSourcesOverlay(modules, common, scope, overlay, func(_, _ string, info os.FileInfo) error {
 		total += info.Size()
 		if total > limit {
 			return fmt.Errorf("remote source exceeds %dMiB; narrow the module", limit>>20)
@@ -506,10 +559,14 @@ func remoteSourceSize(modules []string, common string, scope remoteInputScope, l
 // writeRemoteSources streams a gzip-compressed tar. Source text compresses
 // several-fold and the Mac-to-box link, not CPU, bounds the upload.
 func writeRemoteSources(out io.Writer, modules []string, common string, scope remoteInputScope) error {
+	return writeRemoteSourcesOverlay(out, modules, common, scope, nil)
+}
+
+func writeRemoteSourcesOverlay(out io.Writer, modules []string, common string, scope remoteInputScope, overlay *remoteGoOverlay) error {
 	zw := gzip.NewWriter(out)
 	tw := tar.NewWriter(zw)
 	var total int64
-	err := walkRemoteSources(modules, common, scope, func(rel, path string, info os.FileInfo) error {
+	err := walkRemoteSourcesOverlay(modules, common, scope, overlay, func(rel, path string, info os.FileInfo) error {
 		total += info.Size()
 		if total > remoteSourceLimit {
 			return errors.New("remote source exceeds 512MiB; narrow the module")
@@ -597,7 +654,15 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 		return reject(err.Error())
 	}
 	scope := remoteInputScopeFor(options.Command[1])
-	sourceBytes, err := remoteSourceSize(modules, common, scope, remoteSourceLimit)
+	overlayPath, _, cleanGoflags := extractRemoteOverlay(goArgv, os.Getenv("GOFLAGS"))
+	var overlay *remoteGoOverlay
+	if overlayPath != "" {
+		overlay, err = loadRemoteGoOverlay(overlayPath, workdir, modules, common)
+		if err != nil {
+			return reject(err.Error())
+		}
+	}
+	sourceBytes, err := remoteSourceSizeOverlay(modules, common, scope, overlay, remoteSourceLimit)
 	if err != nil {
 		return reject(err.Error())
 	}
@@ -622,6 +687,9 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	}
 	argv, output := build.argv, build.output
 	argv[0] = "go"
+	if overlay != nil {
+		_, argv, _ = extractRemoteOverlay(argv, "")
+	}
 	placementKeys := NewPlacementKeys(cwd, options.Command)
 	placementKey := placementKeys.Exact
 	if placeLocally(dir, policy, options, placementKeys, ToolFamilyGo, streams.Stderr) {
@@ -712,7 +780,7 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	var deltaUpload remoteSourceUpload
 	useDelta := remoteSourceDeltaEnabled()
 	if useDelta {
-		up, deltaErr := uploadRemoteSourcesDelta(ctx, ssh, streams.Stderr, dir, policy.Host, remote, "pressure-"+job, common, modules, scope)
+		up, deltaErr := uploadRemoteSourcesDeltaOverlay(ctx, ssh, streams.Stderr, dir, policy.Host, remote, "pressure-"+job, common, modules, scope, overlay)
 		switch {
 		case errors.Is(deltaErr, errRemoteSourceUnsupported):
 			useDelta = false
@@ -733,7 +801,7 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 		if err = upload.Start(); err != nil {
 			return true, 1, err
 		}
-		writeErr := writeRemoteSources(pipe, modules, common, scope)
+		writeErr := writeRemoteSourcesOverlay(pipe, modules, common, scope, overlay)
 		_ = pipe.Close()
 		err = upload.Wait()
 		if writeErr != nil || err != nil {
@@ -760,7 +828,7 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	// 300 s) so it never queues behind a suite. The runner reruns it heavy if
 	// it outgrows the lane, so a wrong guess costs time, never a verdict.
 	lane, procs, memlimit, parallel := remoteLane(options)
-	command := remoteRunnerPrelude() + preflight + "cd " + shellQuote("./"+filepath.ToSlash(rel)) + " && " + remoteGoInvocation(lane, procs, memlimit, parallel, os.Getenv("GOFLAGS"), remoteBuildEnvironment(profile, remote), argv)
+	command := remoteRunnerPrelude() + preflight + "cd " + shellQuote("./"+filepath.ToSlash(rel)) + " && " + remoteGoInvocation(lane, procs, memlimit, parallel, cleanGoflags, remoteBuildEnvironment(profile, remote), argv)
 	if output != "" {
 		command += remoteBuildArtifactSeal(remote, output)
 	}

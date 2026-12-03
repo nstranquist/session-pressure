@@ -690,3 +690,69 @@ func TestTestVolumeReclaimReasons(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkLimitsTestTmpdirRootValidation(t *testing.T) {
+	policy := DefaultPolicy(16384)
+	policy.WorkLimits.TestTmpdirRoot = "/Volumes/pressure-scratch"
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("clean absolute test_tmpdir_root rejected: %v", err)
+	}
+	for _, bad := range []string{"relative/path", "/", "/Volumes/a/../b"} {
+		policy.WorkLimits.TestTmpdirRoot = bad
+		if err := policy.Validate(); err == nil {
+			t.Fatalf("bad test_tmpdir_root %q accepted", bad)
+		}
+	}
+}
+
+func TestSuppressVolumeDaemonsCreatesMarkers(t *testing.T) {
+	root := t.TempDir()
+	suppressVolumeDaemons(root)
+	for _, rel := range []string{".metadata_never_index", filepath.Join(".fseventsd", "no_log")} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Fatalf("expected marker %s: %v", rel, err)
+		}
+	}
+}
+
+func TestStaticTestVolumeSkipsMemoryPressureAndNeverDetaches(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	fake.Static = true
+	fake.mounted = true
+	detached := false
+	fake.Detach = func(context.Context, string) error {
+		detached = true
+		return nil
+	}
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, nil)
+	now := time.Now()
+	coordinator.Now = func() time.Time { return now }
+	if err := NewTelemetryStore(coordinator.Dir).WriteLatest(Snapshot{
+		Timestamp: now, Level: LevelWarning, SwapThrashLatched: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	setup := prepareTestTmpdir(coordinator, WorkClassTest, "abcdef0123456789", []string{"TMPDIR=/private/tmp"}, &stderr)
+	if setup.placement != TestTmpdirIsolated || setup.reason != TestTmpdirReasonMounted {
+		t.Fatalf("static volume placement=%q reason=%q, want isolated/mounted even under swap latch", setup.placement, setup.reason)
+	}
+	setup.release(coordinator, &stderr)
+	if detached {
+		t.Fatal("static volume must never call Detach on reclaim")
+	}
+}
+
+func TestStaticTestVolumeFailsClosedWhenNotSeparateDevice(t *testing.T) {
+	plainDir := filepath.Join(t.TempDir(), "not-mounted")
+	if err := os.MkdirAll(plainDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if mountedSeparateDevice(plainDir) {
+		t.Fatal("plain subdirectory on same filesystem reported as separate mounted device")
+	}
+	vol := NewStaticTestVolume(t.TempDir(), plainDir)
+	if _, reason, err := vol.Acquire(context.Background(), "0123456789abcdef"); err == nil || reason != TestTmpdirReasonCreateFailed {
+		t.Fatalf("unmounted static volume acquire: reason=%q err=%v, want create_failed error", reason, err)
+	}
+}

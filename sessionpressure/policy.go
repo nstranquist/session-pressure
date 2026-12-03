@@ -208,6 +208,10 @@ type WorkLimits struct {
 	// agent stores. "inherit" keeps the caller's TMPDIR on this
 	// host. One run can keep it with SESSION_PRESSURE_TEST_TMPDIR=inherit.
 	TestTmpdir string `json:"test_tmpdir,omitempty"`
+	// TestTmpdirRoot names an optional pre-mounted dedicated volume (such as
+	// a separate physical APFS container) for test lease directories instead
+	// of creating a RAM disk via hdiutil. Must be an absolute clean path.
+	TestTmpdirRoot string `json:"test_tmpdir_root,omitempty"`
 	// AllowOverrideBeyondCapacity lets an explicit operator override (work
 	// override) admit its waiter past the weighted Capacity ceiling. It
 	// widens only that logical cap: the host-pressure admission gate -
@@ -716,6 +720,11 @@ func (policy Policy) Validate() error {
 	case "", TestTmpdirModeVolume, TestTmpdirModeInherit:
 	default:
 		return fmt.Errorf("work test_tmpdir %q must be %s or %s", w.TestTmpdir, TestTmpdirModeVolume, TestTmpdirModeInherit)
+	}
+	if root := strings.TrimSpace(w.TestTmpdirRoot); root != "" {
+		if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
+			return fmt.Errorf("work test_tmpdir_root %q must be a clean non-root absolute path", w.TestTmpdirRoot)
+		}
 	}
 	if w.WarningCapacity < 1 || w.WarningCapacity > w.Capacity {
 		return errors.New("work warning_capacity must be positive and no greater than capacity")

@@ -110,7 +110,11 @@ func createRAMDisk(ctx context.Context, mountPoint string) (err error) {
 		"-mountPoint", mountPoint, volumeDevice); err != nil {
 		return err
 	}
-	return os.Chmod(mountPoint, 0o700)
+	if err = os.Chmod(mountPoint, 0o700); err != nil {
+		return err
+	}
+	suppressVolumeDaemons(mountPoint)
+	return nil
 }
 
 // waitRAMDiskVolume finds the APFS volume that newfs_apfs made on the

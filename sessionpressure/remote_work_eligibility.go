@@ -147,9 +147,10 @@ func remoteOutputReason(argv []string, getenv func(string) string) string {
 }
 
 // goFlagsNamingLocalFiles always reference a file the runner does not have
-// (or a local program), whatever the spelling of their value.
+// (or a local program), whatever the spelling of their value. -overlay is
+// applied locally while streaming module sources (remote_work_overlay.go).
 var goFlagsNamingLocalFiles = map[string]bool{
-	"-modfile": true, "-overlay": true, "-toolexec": true, "-exec": true, "-vettool": true,
+	"-modfile": true, "-toolexec": true, "-exec": true, "-vettool": true,
 }
 
 type goArg struct {
@@ -186,8 +187,8 @@ func splitGoArgs(args []string) []goArg {
 func localFileReason(source string, args []goArg) string {
 	for _, a := range args {
 		switch {
-		case a.flag == "-o":
-			continue // the output is fetched back explicitly
+		case a.flag == "-o", a.flag == "-overlay":
+			continue // -o is fetched back explicitly; -overlay is applied to uploaded sources
 		case goFlagsNamingLocalFiles[a.flag] && a.value != "":
 			return source + " " + a.flag + " names a local file"
 		case a.flag == "-pgo" && a.value != "" && a.value != "auto" && a.value != "off":

@@ -4799,6 +4799,12 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "test_tmpdir_root",
+            "schema": {
+              "type": "string"
+            }
           }
         ]
       }

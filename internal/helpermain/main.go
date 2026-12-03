@@ -291,7 +291,7 @@ func runWorkCommandSource(args []string, reportPath string) (int, sessionpressur
 // newWorkRunCoordinator is the coordinator for leased work: test leases get
 // TMPDIR on the test volume, and each placement reaches product telemetry.
 func newWorkRunCoordinator(dir string, limits sessionpressure.WorkLimits) *sessionpressure.WorkCoordinator {
-	return sessionpressure.NewWorkCoordinator(dir, limits).WithTestVolume(sessionpressure.DefaultTestVolume(), recordTestTmpdir)
+	return sessionpressure.NewWorkCoordinator(dir, limits).WithTestVolume(sessionpressure.TestVolumeForLimits(limits), recordTestTmpdir)
 }
 
 // recordTestTmpdir exports one test TMPDIR placement or volume reclaim. A
