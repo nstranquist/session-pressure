@@ -3,7 +3,6 @@ package sessionpressure
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +85,7 @@ func TestStallGuardUsesPersistedCapacity(t *testing.T) {
 			monitor.observeQueueStall(Snapshot{Timestamp: now, Level: LevelNormal, GuardRole: "resident", FreePercent: 60, PhysicalMemoryMB: 16384})
 			now = now.Add(10 * time.Second)
 		}
-		body, _ := os.ReadFile(filepath.Join(coordinator.Dir, "work-control-events.jsonl"))
+		body, _ := readControlEventBytes(coordinator.Dir)
 		return strings.Count(string(body), `"event":"work_queue_stall"`)
 	}
 	if got := run(16); got != 0 {

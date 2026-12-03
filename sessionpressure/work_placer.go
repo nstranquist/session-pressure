@@ -129,7 +129,7 @@ func readPlacementHistory(dir string, keys PlacementKeys, now time.Time) (exact,
 			}
 		}
 	}
-	exact.remoteMS, family.remoteMS = readRemoteDurations(filepath.Join(dir, "work-control-events.jsonl"), keys, since)
+	exact.remoteMS, family.remoteMS = readRemoteDurations(dir, keys, since)
 	for _, h := range []*placementHistory{&exact, &family} {
 		h.localMS, h.remoteMS = lastSamples(h.localMS), lastSamples(h.remoteMS)
 	}
@@ -155,19 +155,11 @@ func lastSamples(values []int64) []int64 {
 	return values
 }
 
-func readRemoteDurations(path string, keys PlacementKeys, since time.Time) (exact, family []int64) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, nil
-	}
-	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+func readRemoteDurations(dir string, keys PlacementKeys, since time.Time) (exact, family []int64) {
 	matches := func(line []byte, key string) bool { return key != "" && bytes.Contains(line, []byte(key)) }
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	consume := func(line []byte) {
 		if !matches(line, keys.Exact) && !matches(line, keys.Family) {
-			continue
+			return
 		}
 		var row struct {
 			Event string    `json:"event"`
@@ -180,16 +172,29 @@ func readRemoteDurations(path string, keys PlacementKeys, since time.Time) (exac
 			} `json:"attrs"`
 		}
 		if json.Unmarshal(line, &row) != nil || row.Event != "remote_work_finished" {
-			continue
+			return
 		}
 		if row.Attrs.Failed || row.Attrs.DurationMS <= 0 || row.TS.Before(since) {
-			continue
+			return
 		}
 		if keys.Exact != "" && row.Attrs.PlacementKey == keys.Exact {
 			exact = append(exact, row.Attrs.DurationMS)
 		}
 		if keys.Family != "" && row.Attrs.PlacementFamilyKey == keys.Family {
 			family = append(family, row.Attrs.DurationMS)
+		}
+	}
+	if file, err := os.Open(filepath.Join(dir, "work-control-events.jsonl")); err == nil {
+		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 64<<10), 1<<20)
+		for scanner.Scan() {
+			consume(scanner.Bytes())
+		}
+		_ = file.Close()
+	}
+	if sqliteRows, err := readWorkControlEventPayloadsSQLite(dir, since, "remote_work_finished"); err == nil {
+		for _, raw := range sqliteRows {
+			consume(raw)
 		}
 	}
 	return exact, family

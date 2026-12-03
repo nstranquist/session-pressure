@@ -226,6 +226,11 @@ func ReadSwapThrashEpisodes(dir string, since, now time.Time) (SwapThrashEpisode
 			return SwapThrashEpisodes{}, scanErr
 		}
 	}
+	sqliteRows, err := readSwapThrashEventsSQLite(dir, since)
+	if err != nil {
+		return SwapThrashEpisodes{}, err
+	}
+	rows = append(rows, sqliteRows...)
 	return summarizeSwapThrashEpisodes(rows, now), nil
 }
 

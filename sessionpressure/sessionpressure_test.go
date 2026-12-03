@@ -1451,12 +1451,13 @@ func TestProductionActionWireSizeFitsReservedProjection(t *testing.T) {
 	if err := store.AppendAction(action); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(store.actionDayPath(now))
-	if err != nil {
+	if info, err := os.Stat(store.sqlitePath()); err != nil {
 		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("sqlite mode = %o", info.Mode().Perm())
 	}
-	if info.Size() > maxProjectedActionRecordBytes {
-		t.Fatalf("bounded production action row=%d bytes, reserve=%d", info.Size(), maxProjectedActionRecordBytes)
+	if got := store.BytesForDay(now); got <= 0 || got > maxProjectedActionRecordBytes {
+		t.Fatalf("bounded production action row=%d bytes, reserve=%d", got, maxProjectedActionRecordBytes)
 	}
 }
 
@@ -1500,25 +1501,40 @@ func TestActionTelemetryRotatesAccountsAndPrunesWithSnapshots(t *testing.T) {
 	if err := store.AppendEvent(TelemetryEvent{Timestamp: now, Event: "heartbeat"}); err != nil {
 		t.Fatal(err)
 	}
-	actionInfo, err := os.Stat(store.actionDayPath(now))
-	if err != nil {
+	if info, err := os.Stat(store.sqlitePath()); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("telemetry sqlite mode = %o", info.Mode().Perm())
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "actions-*.jsonl")); len(matches) != 0 {
+		t.Fatalf("expected zero new actions jsonl files, got %v", matches)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "snapshots-*.jsonl")); len(matches) != 0 {
+		t.Fatalf("expected zero new snapshots jsonl files, got %v", matches)
+	}
+	if got := store.BytesForDay(now); got <= 0 {
+		t.Fatalf("daily telemetry bytes = %d, want > 0", got)
+	}
+	// Seed legacy JSONL shards to verify Prune still archives aged legacy files.
+	legacyOldAction, _ := json.Marshal(Action{SchemaVersion: SchemaVersion, Timestamp: old, Kind: "test", Level: LevelCritical, Result: "skipped"})
+	if err := os.WriteFile(store.actionDayPath(old), append(legacyOldAction, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eventInfo, err := os.Stat(store.dayPath(now))
-	if err != nil {
+	legacyRecentAction, _ := json.Marshal(Action{SchemaVersion: SchemaVersion, Timestamp: recent, Kind: "test", Level: LevelCritical, Result: "skipped"})
+	if err := os.WriteFile(store.actionDayPath(recent), append(legacyRecentAction, '\n'), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	if got, want := store.BytesForDay(now), actionInfo.Size()+eventInfo.Size(); got != want {
-		t.Fatalf("daily telemetry bytes = %d, want %d", got, want)
 	}
 	if err := store.Prune(14); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(store.actionDayPath(old)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("old action shard was not pruned: %v", err)
+		t.Fatalf("old legacy action shard was not pruned: %v", err)
 	}
 	if _, err := os.Stat(store.actionDayPath(recent)); err != nil {
-		t.Fatalf("recent action shard was pruned: %v", err)
+		t.Fatalf("recent legacy action shard was pruned: %v", err)
+	}
+	if err := os.Remove(store.actionDayPath(recent)); err != nil {
+		t.Fatal(err)
 	}
 	actions, err := store.ReadActions(10, recent.Add(-time.Minute))
 	if err != nil || len(actions) != 2 || !actions[0].Timestamp.Equal(recent) || !actions[1].Timestamp.Equal(now) {

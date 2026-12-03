@@ -348,7 +348,7 @@ func TestRemoteReplaceTargetFailsAsCommandNotRefusal(t *testing.T) {
 				t.Fatalf("error %q lacks %q", text, want)
 			}
 		}
-		events, readErr := os.ReadFile(filepath.Join(dir, "work-control-events.jsonl"))
+		events, readErr := readControlEventBytes(dir)
 		if readErr != nil {
 			t.Fatalf("read control events: %v", readErr)
 		}

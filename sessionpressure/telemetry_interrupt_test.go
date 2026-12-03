@@ -67,13 +67,12 @@ func TestHeartbeatAppendEventIncludesWrapperInterrupts(t *testing.T) {
 	if err := tel.AppendEvent(TelemetryEvent{Timestamp: now, Event: "heartbeat", Snapshot: &snap}); err != nil {
 		t.Fatal(err)
 	}
-	body, err := os.ReadFile(tel.dayPath(now))
+	lines, err := tel.readEventPayloadsSQLite(now.Local().Format("20060102"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := splitJSONL(body)
 	if len(lines) == 0 {
-		t.Fatal("empty telemetry day file")
+		t.Fatal("empty telemetry sqlite store")
 	}
 	var event TelemetryEvent
 	if err := json.Unmarshal(lines[len(lines)-1], &event); err != nil {

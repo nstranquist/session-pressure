@@ -220,7 +220,7 @@ func TestRemoteModuleRefusalKeepsTheRefusalContract(t *testing.T) {
 	if strings.Contains(text, remoteRunnerAdvice) {
 		t.Fatalf("refusal %q still sends the caller to a runner profile", text)
 	}
-	events, err := os.ReadFile(filepath.Join(dir, "work-control-events.jsonl"))
+	events, err := readControlEventBytes(dir)
 	if err != nil || !strings.Contains(string(events), `"module_hint":"scripts/go.mod"`) || !strings.Contains(string(events), `"reason":"remote Go work requires a module"`) {
 		t.Fatalf("control event = %s (%v)", events, err)
 	}

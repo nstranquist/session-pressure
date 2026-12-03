@@ -129,23 +129,32 @@ type controlRow struct {
 	Attrs json.RawMessage `json:"attrs"`
 }
 
-// readControlRows returns the work control events at or after since.
+// readControlRows returns the work control events at or after since across both
+// the SQLite work-control ledger and any legacy work-control-events.jsonl file.
 func readControlRows(dir string, since time.Time, names ...string) []controlRow {
-	file, err := os.Open(filepath.Join(dir, "work-control-events.jsonl"))
-	if err != nil {
-		return nil
-	}
-	defer file.Close()
 	var rows []controlRow
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64<<10), 1<<20)
-	for scanner.Scan() {
-		var row controlRow
-		if json.Unmarshal(scanner.Bytes(), &row) != nil || row.TS.Before(since) || !slices.Contains(names, row.Event) {
-			continue
+	if file, err := os.Open(filepath.Join(dir, "work-control-events.jsonl")); err == nil {
+		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 64<<10), 1<<20)
+		for scanner.Scan() {
+			var row controlRow
+			if json.Unmarshal(scanner.Bytes(), &row) != nil || row.TS.Before(since) || !slices.Contains(names, row.Event) {
+				continue
+			}
+			rows = append(rows, row)
 		}
-		rows = append(rows, row)
+		_ = file.Close()
 	}
+	if sqlitePayloads, err := readWorkControlEventPayloadsSQLite(dir, since, names...); err == nil {
+		for _, raw := range sqlitePayloads {
+			var row controlRow
+			if json.Unmarshal(raw, &row) != nil || row.TS.Before(since) || !slices.Contains(names, row.Event) {
+				continue
+			}
+			rows = append(rows, row)
+		}
+	}
+	slices.SortStableFunc(rows, func(a, b controlRow) int { return a.TS.Compare(b.TS) })
 	return rows
 }
 

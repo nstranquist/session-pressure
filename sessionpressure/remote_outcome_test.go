@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/nstranquist/session-pressure/internal/telemetry"
@@ -163,7 +161,7 @@ func TestRecordControlEventEmitsClosedOutcomeAndErrorCode(t *testing.T) {
 		"failed":    true,
 	})
 
-	raw, err := os.ReadFile(filepath.Join(dir, "work-control-events.jsonl"))
+	raw, err := readControlEventBytes(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

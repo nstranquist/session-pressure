@@ -448,11 +448,14 @@ func TestDiskWriteTelemetryNeverPersistsWriterIdentity(t *testing.T) {
 	if err := store.AppendEvent(event); err != nil {
 		t.Fatal(err)
 	}
-	body, err := os.ReadFile(store.dayPath(now))
+	payloads, err := store.readEventPayloadsSQLite(now.Local().Format("20060102"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(body)
+	if len(payloads) == 0 {
+		t.Fatal("expected telemetry row in sqlite")
+	}
+	text := string(payloads[len(payloads)-1])
 	if strings.Contains(text, "4242") || strings.Contains(text, "disk_write_writers") {
 		t.Fatalf("writer identity leaked to telemetry: %s", text)
 	}

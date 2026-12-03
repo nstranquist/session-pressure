@@ -37,23 +37,20 @@ func TestPersistNVMeSMARTDedupesUnchangedWear(t *testing.T) {
 	if err != nil || !appended {
 		t.Fatalf("moved wear should append: appended=%v err=%v", appended, err)
 	}
-	body, err := os.ReadFile(nvmeSMARTHistoryPath(dir))
+	if _, err := os.Stat(nvmeSMARTHistoryPath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("expected zero legacy nvme jsonl writes, stat err=%v", err)
+	}
+	if info, err := os.Stat(nvmeSMARTHistorySQLitePath(dir)); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("nvme sqlite mode = %o", info.Mode().Perm())
+	}
+	rows, err := readNVMeSMARTHistorySQLite(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := 0
-	for _, line := range splitLines(body) {
-		if len(line) == 0 {
-			continue
-		}
-		lines++
-		var row NVMeSMARTSnapshot
-		if err := json.Unmarshal(line, &row); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if lines != 2 {
-		t.Fatalf("history lines=%d want 2", lines)
+	if len(rows) != 2 {
+		t.Fatalf("history rows=%d want 2", len(rows))
 	}
 	latest, err := os.ReadFile(nvmeSMARTLatestPath(dir))
 	if err != nil {
@@ -75,20 +72,4 @@ func TestDataUnitsToBytesUsesNVMeSpec(t *testing.T) {
 	if got := dataUnitsToBytes(2); got != 1_024_000 {
 		t.Fatalf("dataUnitsToBytes(2)=%d want 1024000", got)
 	}
-}
-
-func splitLines(body []byte) [][]byte {
-	var lines [][]byte
-	start := 0
-	for i, b := range body {
-		if b != '\n' {
-			continue
-		}
-		lines = append(lines, body[start:i])
-		start = i + 1
-	}
-	if start < len(body) {
-		lines = append(lines, body[start:])
-	}
-	return lines
 }

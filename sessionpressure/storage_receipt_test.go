@@ -16,13 +16,16 @@ func TestStorageReceiptStorePersistsPrivateBoundedHistory(t *testing.T) {
 	if err := store.Append(row); err != nil {
 		t.Fatal(err)
 	}
-	path := store.dayPath(row.FinishedAt)
+	path := store.sqlitePath()
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o", info.Mode().Perm())
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "storage-actions-*.jsonl")); len(matches) != 0 {
+		t.Fatalf("expected zero legacy jsonl files on sqlite append, got %v", matches)
 	}
 	rows, err := store.Read(now.Add(-time.Hour), 10)
 	if err != nil || len(rows) != 1 || rows[0].ProviderID != "pnpm-store" {

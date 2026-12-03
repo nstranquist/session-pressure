@@ -1,8 +1,6 @@
 package sessionpressure
 
 import (
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -141,7 +139,7 @@ func TestRequiredRemotePlacementNeverEntersLocalAdmission(t *testing.T) {
 			if !strings.Contains(text, wantSub) {
 				t.Fatalf("err = %q, want substring %q", text, wantSub)
 			}
-			events, readErr := os.ReadFile(filepath.Join(dir, "work-control-events.jsonl"))
+			events, readErr := readControlEventBytes(dir)
 			if readErr != nil {
 				t.Fatalf("read control events: %v", readErr)
 			}

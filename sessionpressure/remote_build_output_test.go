@@ -312,7 +312,7 @@ func TestTryRemoteWorkChecksTheImplicitBinary(t *testing.T) {
 	}
 	// The failures name the probe that found the binary; the refusal of an
 	// explicit -o ran no probe and records none.
-	body, err := os.ReadFile(filepath.Join(dir, "work-control-events.jsonl"))
+	body, err := readControlEventBytes(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +427,7 @@ func TestTryRemoteWorkRefusesGoEnvFileGOFLAGSBeforeUpload(t *testing.T) {
 	if !fileHandled || fileCode != envCode || !IsWorkRefusal(fileErr) || fileErr.Error() != envErr.Error() {
 		t.Fatalf("go env file GOFLAGS: handled=%v code=%d err=%v; want same refusal as env (%v)", fileHandled, fileCode, fileErr, envErr)
 	}
-	body, err := os.ReadFile(filepath.Join(stateDir, "work-control-events.jsonl"))
+	body, err := readControlEventBytes(stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

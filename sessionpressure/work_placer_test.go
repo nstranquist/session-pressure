@@ -140,7 +140,7 @@ func TestPlaceLocallyRecordsEveryDecision(t *testing.T) {
 	if !strings.Contains(stderr.String(), "placer kept this check on the idle Mac (explore_local by key history") {
 		t.Fatalf("local decision was silent: %q", stderr.String())
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "work-control-events.jsonl"))
+	raw, err := readControlEventBytes(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

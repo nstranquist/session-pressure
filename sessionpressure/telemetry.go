@@ -312,7 +312,7 @@ func (store *TelemetryStore) AppendEvent(event TelemetryEvent) error {
 	if err != nil {
 		return err
 	}
-	return jsonl.AppendLine(store.dayPath(event.Timestamp), body, 0o600)
+	return store.appendEventSQLite(event, body)
 }
 
 func (store *TelemetryStore) WriteLatest(snapshot Snapshot) error {
@@ -357,7 +357,7 @@ func (store *TelemetryStore) AppendAction(action Action) error {
 	if err != nil {
 		return err
 	}
-	return jsonl.AppendLine(store.actionDayPath(action.Timestamp), body, 0o600)
+	return store.appendActionSQLite(action, body, false)
 }
 
 // AppendActionDurable fsyncs an action row before acknowledging it. It keeps a
@@ -378,11 +378,11 @@ func (store *TelemetryStore) AppendActionDurable(action Action) error {
 	if err != nil {
 		return err
 	}
-	return jsonl.AppendLineDurable(store.actionDayPath(action.Timestamp), body, 0o600)
+	return store.appendActionSQLite(action, body, true)
 }
 
 func (store *TelemetryStore) BytesForDay(t time.Time) int64 {
-	var total int64
+	total := store.sqliteBytesForDay(t.Local().Format("20060102"))
 	for _, path := range []string{store.dayPath(t), store.actionDayPath(t)} {
 		if info, err := os.Stat(path); err == nil {
 			total += info.Size()
@@ -427,6 +427,11 @@ func (store *TelemetryStore) ReadActions(limit int, since time.Time) ([]Action, 
 		}
 		rows = append(rows, fileRows...)
 	}
+	sqliteRows, sqliteErr := store.readActionsSQLite(since)
+	if sqliteErr != nil {
+		return nil, sqliteErr
+	}
+	rows = append(rows, sqliteRows...)
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Timestamp.Before(rows[j].Timestamp) })
 	if limit > 0 && len(rows) > limit {
 		rows = rows[len(rows)-limit:]
@@ -500,6 +505,12 @@ func (store *TelemetryStore) ReadEvents(limit int, since time.Time) ([]Telemetry
 			return nil, scanErr
 		}
 	}
+	sqliteRows, sqliteErr := store.readEventsSQLite(since)
+	if sqliteErr != nil {
+		return nil, sqliteErr
+	}
+	rows = append(rows, sqliteRows...)
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Timestamp.Before(rows[j].Timestamp) })
 	if limit > 0 && len(rows) > limit {
 		rows = rows[len(rows)-limit:]
 	}

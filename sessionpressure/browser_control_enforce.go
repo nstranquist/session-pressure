@@ -3,9 +3,7 @@ package sessionpressure
 import (
 	"context"
 	"encoding/json"
-	"github.com/nstranquist/session-pressure/internal/filelock"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -103,8 +101,9 @@ func enforceBrowserControl(ctx context.Context, dir string, evidence *browserCon
 }
 
 func recordControlEvent(dir string, event map[string]any) {
+	now := time.Now().UTC()
 	name, _ := event["event"].(string)
-	row := map[string]any{"schema_version": 1, "event": name, "ts": time.Now().UTC().Format(time.RFC3339Nano), "source": "session-pressure-work-control", "surface": "session-pressure", "command": "session pressure work control", "privacy": "local", "attrs": event}
+	row := map[string]any{"schema_version": 1, "event": name, "ts": now.Format(time.RFC3339Nano), "source": "session-pressure-work-control", "surface": "session-pressure", "command": "session pressure work control", "privacy": "local", "attrs": event}
 	if code, exists := event["exit_code"]; exists {
 		exitCode, hasInt := controlExitCode(code)
 		failed, _ := event["failed"].(bool)
@@ -121,17 +120,5 @@ func recordControlEvent(dir string, event map[string]any) {
 	if err != nil {
 		return
 	}
-	_ = filelock.WithFileLockContext(context.Background(), filepath.Join(dir, "work-control-events"), time.Second, func() error {
-		path := filepath.Join(dir, "work-control-events.jsonl")
-		if info, err := os.Stat(path); err == nil && info.Size() > 4<<20 {
-			_ = os.Rename(path, path+".previous")
-		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		_, err = f.Write(append(body, '\n'))
-		return err
-	})
+	_ = appendWorkControlEventSQLite(dir, now, name, body)
 }
