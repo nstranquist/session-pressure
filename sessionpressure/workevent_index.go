@@ -39,6 +39,7 @@ import (
 
 const (
 	workEventIndexName         = "work-events.sqlite"
+	workEventSQLiteShard       = "sqlite"
 	workEventIndexSchema       = 1
 	workEventIndexBusyTimeout  = 5 * time.Second
 	workEventIndexMaxLineBytes = 1 << 20
@@ -187,6 +188,9 @@ func (store *WorkEventStore) syncWorkEventIndex(db *sql.DB, onlyShard string) er
 }
 
 func dropWorkEventShard(db *sql.DB, name string) error {
+	if name == workEventSQLiteShard {
+		return nil
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -359,6 +363,44 @@ func (store *WorkEventStore) indexAppendedWorkEvent(path string) error {
 		return err
 	}
 	return store.syncWorkEventIndex(db, filepath.Base(path))
+}
+
+// appendWorkEventSQLite inserts one validated work event directly into
+// work-events.sqlite with idempotent event_id deduplication across both legacy
+// JSONL shards and native SQLite rows.
+func (store *WorkEventStore) appendWorkEventSQLite(event WorkEvent, body []byte) error {
+	db, err := store.workEventIndex()
+	if err != nil {
+		return err
+	}
+	if err := store.syncWorkEventIndex(db, filepath.Base(store.dayPath(event.Timestamp))); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var existing int
+	if err := tx.QueryRow(`SELECT 1 FROM work_events WHERE event_id = ?`, event.EventID).Scan(&existing); err == nil {
+		return nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if hook := store.appendWindowHook; hook != nil {
+		hook()
+	}
+	var nextLine int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(line), 0) + 1 FROM work_events WHERE shard = ?`, workEventSQLiteShard).Scan(&nextLine); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`INSERT OR IGNORE INTO work_events (event_id, shard, line, ts_unix_nano, event, operation_id, class, row_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		event.EventID, workEventSQLiteShard, nextLine, event.Timestamp.UTC().UnixNano(), string(event.Event), event.OperationID, string(event.Class), body,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (store *WorkEventStore) indexedOperationHasTerminal(operationID string) (bool, error) {

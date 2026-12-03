@@ -3,10 +3,12 @@ package sessionpressure
 import (
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,6 +31,9 @@ type wrapperInterruptCounter struct {
 	dir             string
 	startDay        string
 	shards          []wrapperInterruptShard
+	sqliteLine      int64
+	sqliteMtime     time.Time
+	sqliteSize      int64
 	seenEventIDs    map[uint64]struct{}
 	failed          map[string]struct{}
 	latestInterrupt map[string]time.Time
@@ -50,6 +55,9 @@ func newWrapperInterruptCounter(dir string) *wrapperInterruptCounter {
 func (counter *wrapperInterruptCounter) reset(startDay string) {
 	counter.startDay = startDay
 	counter.shards = nil
+	counter.sqliteLine = 0
+	counter.sqliteMtime = time.Time{}
+	counter.sqliteSize = 0
 	counter.seenEventIDs = make(map[uint64]struct{})
 	counter.failed = make(map[string]struct{})
 	counter.latestInterrupt = make(map[string]time.Time)
@@ -95,6 +103,10 @@ func (counter *wrapperInterruptCounter) count(since, generatedAt time.Time) (int
 			counter.reset("")
 			return 0, err
 		}
+	}
+	if err := counter.consumeSQLite(maximumTimestamp); err != nil {
+		counter.reset("")
+		return 0, err
 	}
 	interrupted := 0
 	for _, at := range counter.latestInterrupt {
@@ -226,6 +238,60 @@ func (counter *wrapperInterruptCounter) add(line []byte, maximumTimestamp time.T
 	if IsWrapperInterruptEvent(event) && event.Timestamp.After(counter.latestInterrupt[event.OperationID]) {
 		counter.latestInterrupt[event.OperationID] = event.Timestamp
 	}
+	return nil
+}
+
+func (counter *wrapperInterruptCounter) consumeSQLite(maximumTimestamp time.Time) error {
+	dbPath := filepath.Join(counter.dir, workEventIndexName)
+	info, err := os.Stat(dbPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	latestMtime := info.ModTime()
+	totalSize := info.Size()
+	if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+		if walInfo.ModTime().After(latestMtime) {
+			latestMtime = walInfo.ModTime()
+		}
+		totalSize += walInfo.Size()
+	}
+	if !counter.sqliteMtime.IsZero() && latestMtime.Equal(counter.sqliteMtime) && totalSize == counter.sqliteSize {
+		return nil
+	}
+	query := url.Values{}
+	query.Set("mode", "ro")
+	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", workEventIndexBusyTimeout.Milliseconds()))
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rows, err := db.Query(
+		`SELECT line, row_json FROM work_events WHERE shard = ? AND line > ? ORDER BY line ASC`,
+		workEventSQLiteShard, counter.sqliteLine,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var line int64
+		var raw []byte
+		if err := rows.Scan(&line, &raw); err != nil {
+			return err
+		}
+		if err := counter.add(raw, maximumTimestamp); err != nil {
+			return fmt.Errorf("%s#%d: %w", workEventIndexName, line, err)
+		}
+		counter.sqliteLine = line
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	counter.sqliteMtime = latestMtime
+	counter.sqliteSize = totalSize
 	return nil
 }
 

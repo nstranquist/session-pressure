@@ -3,9 +3,11 @@ package sessionpressurecmd
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/nstranquist/session-pressure/internal/notifyinbox"
 	"github.com/nstranquist/session-pressure/sessionpressure"
+	_ "modernc.org/sqlite"
 )
 
 // storage watch evaluates local disk capacity, Time Machine health, Time
@@ -278,7 +281,7 @@ func storageWatchDue(conditions []storageWatchCondition, state *storageWatchStat
 }
 
 func storageWatchStatePath(dir string) string { return filepath.Join(dir, "storage-watch-state.json") }
-func storageWatchLogPath(dir string) string   { return filepath.Join(dir, "storage-watch-alerts.jsonl") }
+func storageWatchLogPath(dir string) string   { return filepath.Join(dir, "storage-watch-alerts.sqlite") }
 
 func loadStorageWatchState(path string) storageWatchState {
 	state := storageWatchState{SchemaVersion: storageWatchSchema, Episodes: map[string]storageWatchEpisode{}}
@@ -300,13 +303,41 @@ func writeStorageWatchFile(path string, data []byte) error {
 }
 
 func appendStorageWatchLog(path string, record any) error {
+	body, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	lower := strings.ToLower(strings.TrimSpace(path))
+	if strings.HasSuffix(lower, ".sqlite") || strings.HasSuffix(lower, ".db") {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		query := url.Values{}
+		query.Add("_pragma", "busy_timeout(5000)")
+		query.Add("_pragma", "journal_mode(WAL)")
+		query.Add("_pragma", "synchronous(NORMAL)")
+		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS storage_watch_alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, raw_json TEXT NOT NULL)`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`INSERT INTO storage_watch_alerts (raw_json) VALUES (?)`, string(body)); err != nil {
+			return err
+		}
+		_ = os.Chmod(path, 0o600)
+		return nil
+	}
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 	writer := bufio.NewWriter(file)
-	if err := json.NewEncoder(writer).Encode(record); err != nil {
+	if _, err := writer.Write(append(body, '\n')); err != nil {
 		return err
 	}
 	return writer.Flush()

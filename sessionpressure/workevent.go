@@ -548,6 +548,9 @@ func (store *WorkEventStore) AppendDurable(event WorkEvent) error {
 	if err != nil {
 		return err
 	}
+	if !store.scanOnly {
+		return store.appendWorkEventSQLite(event, body)
+	}
 	path := store.dayPath(event.Timestamp)
 	ctx, cancel := context.WithTimeout(context.Background(), workEventIdentityLockTimeout)
 	defer cancel()

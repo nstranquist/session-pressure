@@ -36,15 +36,19 @@ func indexFixtureStore(t *testing.T) (*WorkEventStore, time.Time) {
 	return store, now
 }
 
-// The index answers every filter exactly like the index-free full scan.
+// The index answers every filter exactly like the index-free full scan over
+// legacy JSONL shards.
 func TestWorkEventIndexMatchesFullScan(t *testing.T) {
 	store, now := indexFixtureStore(t)
+	legacy := NewWorkEventStore(store.Dir)
+	legacy.Now = store.Now
+	legacy.scanOnly = true
 	for i := 0; i < 6; i++ {
 		class := WorkClassTest
 		if i%2 == 0 {
 			class = WorkClassBuild
 		}
-		appendIndexFixtureOperation(t, store, now.Add(-time.Duration(i)*20*time.Hour), indexTestOperation(i), class)
+		appendIndexFixtureOperation(t, legacy, now.Add(-time.Duration(i)*20*time.Hour), indexTestOperation(i), class)
 	}
 	maximum := now.Add(maximumWorkClockSkew)
 	filters := []WorkEventFilter{
@@ -95,7 +99,7 @@ func TestWorkEventIndexImportsLinesFromIndexUnawareWriters(t *testing.T) {
 	}
 	// Simulate an old writer: raw JSONL append, no index import.
 	path := store.dayPath(now)
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +128,7 @@ func TestWorkEventIndexImportsLinesFromIndexUnawareWriters(t *testing.T) {
 	}
 }
 
-// AppendDurable stays idempotent through the index.
+// AppendDurable stays idempotent in SQLite without creating JSONL files.
 func TestWorkEventIndexKeepsAppendIdempotent(t *testing.T) {
 	store, now := indexFixtureStore(t)
 	event := validWorkEvent(now, WorkEventQueued)
@@ -133,19 +137,26 @@ func TestWorkEventIndexKeepsAppendIdempotent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	body, err := os.ReadFile(store.dayPath(now))
+	if matches, _ := filepath.Glob(filepath.Join(store.Dir, "work-events-*.jsonl")); len(matches) != 0 {
+		t.Fatalf("unexpected legacy jsonl shards: %v", matches)
+	}
+	db, err := store.workEventIndex()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lines := strings.Count(string(body), "\n"); lines != 1 {
-		t.Fatalf("ledger lines=%d, want 1", lines)
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM work_events`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("sqlite work_events rows=%d err=%v, want 1", rows, err)
 	}
 }
 
-// A duplicate event_id written into the ledger still fails closed.
+// A duplicate event_id written into a legacy JSONL ledger still fails closed.
 func TestWorkEventIndexFailsClosedOnLedgerDuplicate(t *testing.T) {
 	store, now := indexFixtureStore(t)
-	appendIndexFixtureOperation(t, store, now, indexTestOperation(1), WorkClassTest)
+	legacy := NewWorkEventStore(store.Dir)
+	legacy.Now = store.Now
+	legacy.scanOnly = true
+	appendIndexFixtureOperation(t, legacy, now, indexTestOperation(1), WorkClassTest)
 	path := store.dayPath(now)
 	body, err := os.ReadFile(path)
 	if err != nil {
@@ -160,18 +171,21 @@ func TestWorkEventIndexFailsClosedOnLedgerDuplicate(t *testing.T) {
 	}
 }
 
-// A replaced shard (different first line) is re-imported, and a pruned shard
-// leaves the index.
+// A replaced legacy shard (different first line) is re-imported, and a pruned
+// legacy shard leaves the index.
 func TestWorkEventIndexReimportsReplacedShardAndForgetsPruned(t *testing.T) {
 	store, now := indexFixtureStore(t)
-	appendIndexFixtureOperation(t, store, now, indexTestOperation(1), WorkClassTest)
+	legacy := NewWorkEventStore(store.Dir)
+	legacy.Now = store.Now
+	legacy.scanOnly = true
+	appendIndexFixtureOperation(t, legacy, now, indexTestOperation(1), WorkClassTest)
 	if events, err := store.Read(WorkEventFilter{}); err != nil || len(events) != 4 {
 		t.Fatalf("initial read=%d err=%v", len(events), err)
 	}
 	if err := os.Remove(store.dayPath(now)); err != nil {
 		t.Fatal(err)
 	}
-	appendIndexFixtureOperation(t, store, now, indexTestOperation(2), WorkClassBuild)
+	appendIndexFixtureOperation(t, legacy, now, indexTestOperation(2), WorkClassBuild)
 	events, err := store.Read(WorkEventFilter{})
 	if err != nil {
 		t.Fatal(err)
@@ -183,6 +197,7 @@ func TestWorkEventIndexReimportsReplacedShardAndForgetsPruned(t *testing.T) {
 	old := now.AddDate(0, 0, -30)
 	oldStore := NewWorkEventStore(store.Dir)
 	oldStore.Now = func() time.Time { return old }
+	oldStore.scanOnly = true
 	appendIndexFixtureOperation(t, oldStore, old, indexTestOperation(3), WorkClassTest)
 	if events, err := store.Read(WorkEventFilter{}); err != nil || len(events) != 8 {
 		t.Fatalf("two-shard read=%d err=%v", len(events), err)
@@ -239,12 +254,15 @@ func TestWorkEventIndexScopesDiagnosticsToReadWindow(t *testing.T) {
 // must retain the index's operation scope, including invalid lifecycles.
 func TestWorkEventIndexFallbackKeepsScopedDiagnostics(t *testing.T) {
 	store, now := indexFixtureStore(t)
+	legacy := NewWorkEventStore(store.Dir)
+	legacy.Now = store.Now
+	legacy.scanOnly = true
 	good, bad := indexTestOperation(1), indexTestOperation(9)
-	appendIndexFixtureOperation(t, store, now, good, WorkClassTest)
+	appendIndexFixtureOperation(t, legacy, now, good, WorkClassTest)
 	for _, eventType := range []WorkEventType{WorkEventQueued, WorkEventFailed, WorkEventCancelled} {
 		event := validWorkEvent(now.Add(-72*time.Hour), eventType)
 		event.OperationID = bad
-		if err := store.AppendDurable(event); err != nil {
+		if err := legacy.AppendDurable(event); err != nil {
 			t.Fatal(err)
 		}
 	}

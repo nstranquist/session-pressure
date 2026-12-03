@@ -105,3 +105,80 @@ func TestWrapperInterruptCounterMatchesFreshPass(t *testing.T) {
 		t.Fatal("duplicate event_id was accepted after reset")
 	}
 }
+
+func TestWrapperInterruptCounterReadsSQLiteRowsIncrementally(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
+	store := NewWorkEventStore(dir)
+	store.Now = func() time.Time { return now }
+	for index := 0; index < 3; index++ {
+		ev := WorkEvent{
+			SchemaVersion: WorkEventSchemaVersion,
+			Timestamp:     now.Add(-time.Duration(10-index) * time.Minute),
+			Event:         WorkEventCancelled,
+			OperationID:   fmt.Sprintf("%032x", 200_000+index),
+			Class:         WorkClassTest,
+			Weight:        3,
+			Outcome:       "wrapper_interrupt",
+		}
+		if err := store.AppendDurable(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counter := newWrapperInterruptCounter(dir)
+	since := now.Add(-time.Hour)
+	if got, err := counter.count(since, now); err != nil || got != 3 {
+		t.Fatalf("first sqlite count = %d, err = %v; want 3", got, err)
+	}
+	// Appending one more SQLite interrupt increments by 1 without re-scanning old rows.
+	ev := WorkEvent{
+		SchemaVersion: WorkEventSchemaVersion,
+		Timestamp:     now.Add(-time.Minute),
+		Event:         WorkEventCancelled,
+		OperationID:   fmt.Sprintf("%032x", 200_099),
+		Class:         WorkClassTest,
+		Weight:        3,
+		Outcome:       "wrapper_interrupt",
+	}
+	if err := store.AppendDurable(ev); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := counter.count(since, now); err != nil || got != 4 {
+		t.Fatalf("incremental sqlite count = %d, err = %v; want 4", got, err)
+	}
+	if fresh, err := newWrapperInterruptCounter(dir).count(since, now); err != nil || fresh != 4 {
+		t.Fatalf("fresh sqlite count = %d, err = %v; want 4", fresh, err)
+	}
+}
+
+func BenchmarkWrapperInterruptCounterSQLiteIncremental(b *testing.B) {
+	dir := b.TempDir()
+	now := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
+	store := NewWorkEventStore(dir)
+	store.Now = func() time.Time { return now }
+	for index := 0; index < 200; index++ {
+		ev := WorkEvent{
+			SchemaVersion: WorkEventSchemaVersion,
+			Timestamp:     now.Add(-time.Duration(200-index) * time.Second),
+			Event:         WorkEventCancelled,
+			OperationID:   fmt.Sprintf("%032x", 300_000+index),
+			Class:         WorkClassTest,
+			Weight:        3,
+			Outcome:       "wrapper_interrupt",
+		}
+		if err := store.AppendDurable(ev); err != nil {
+			b.Fatal(err)
+		}
+	}
+	counter := newWrapperInterruptCounter(dir)
+	since := now.Add(-time.Hour)
+	if _, err := counter.count(since, now); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := counter.count(since, now); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

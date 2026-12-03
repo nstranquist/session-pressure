@@ -89,7 +89,7 @@ func TestWorkEventStoreIsDurableIdempotentAndLifecycleOrdered(t *testing.T) {
 			t.Fatalf("event order=%+v", events)
 		}
 	}
-	info, err := os.Stat(store.dayPath(now))
+	info, err := os.Stat(filepath.Join(store.Dir, workEventIndexName))
 	if err != nil {
 		t.Fatal(err)
 	}
