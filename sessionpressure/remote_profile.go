@@ -19,8 +19,9 @@ func remoteProfileReason(argv []string, getenv func(string) string) string {
 	}
 	for _, arg := range argv[2:] {
 		// Go reads -flag, --flag, -flag=value and --flag=value alike.
+		// -overlay is applied locally while streaming sources (remote_work_overlay.go).
 		name, _, _ := goFlagName(arg)
-		for _, flag := range []string{"-modfile", "-overlay", "-toolexec", "-exec", "-vettool", "-pgo"} {
+		for _, flag := range []string{"-modfile", "-toolexec", "-exec", "-vettool", "-pgo"} {
 			if name == flag {
 				return flag + " needs local files or tools"
 			}
