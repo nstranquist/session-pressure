@@ -116,8 +116,8 @@ func TestPlanRemoteNodeWork(t *testing.T) {
 		"/srv/build/opt/node-v24.22.2-linux-x64/bin",
 		"/srv/build/opt/pnpm-11.15.1/bin",
 		"pnpm install --frozen-lockfile --prefer-offline --store-dir /srv/build/cache/pnpm-store",
-		"HOME='/srv/build/candidates/pressure-0123/private/home'",
-		"npm_config_cache='/srv/build/candidates/pressure-0123/private/npm-cache'",
+		"HOME='/srv/build/artifacts/pressure-0123/private/home'",
+		"npm_config_cache='/srv/build/artifacts/pressure-0123/private/npm-cache'",
 		"cd \"$R/apps/web\" && exec env 'pnpm' 'exec' 'vitest' 'run'",
 	} {
 		if !strings.Contains(command, want) {

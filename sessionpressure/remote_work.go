@@ -747,12 +747,18 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 		recordControlEvent(dir, event)
 	}()
 	remote := "/srv/build/candidates/pressure-" + job
-	preflight, err := remoteBuildPreflight(profile, policy.Host, policy.DarwinCompilerSHA256, remote)
+	// Sandboxed runner jobs (gaterunner systemd units) execute in a copied
+	// worktree under /srv/build/scheduler/work as an unprivileged pool user.
+	// They cannot write into /srv/build/candidates/pressure-<job> (0700
+	// builder), but /srv/build/artifacts is ACL-writable by every pool user,
+	// mounted ReadWritePaths, and reclaimed back to builder on job exit.
+	artifactRoot := remoteArtifactRoot(job)
+	preflight, err := remoteBuildPreflight(profile, policy.Host, policy.DarwinCompilerSHA256, artifactRoot)
 	if err != nil {
 		return reject(err.Error())
 	}
 	for i := range argv {
-		argv[i] = strings.ReplaceAll(argv[i], "/srv/build/candidates/OUTPUT", remote+"/artifact")
+		argv[i] = strings.ReplaceAll(argv[i], remoteBuildCandidate, artifactRoot+"/artifact")
 	}
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), workTerminationSignals()...)
 	defer stopSignals()
@@ -769,7 +775,7 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 	if err := os.MkdirAll(requestDir, 0700); err != nil {
 		return true, 1, err
 	}
-	request, _ := json.Marshal(map[string]any{"host": policy.Host, "user": policy.User, "request_key": "pressure-" + job, "profile": profile, "remote_path": remote, "started_at": started.UTC()})
+	request, _ := json.Marshal(map[string]any{"host": policy.Host, "user": policy.User, "request_key": "pressure-" + job, "profile": profile, "remote_path": remote, "artifact_path": artifactRoot, "started_at": started.UTC()})
 	if err := atomicWrite(filepath.Join(requestDir, job+".json"), append(request, '\n'), 0600); err != nil {
 		return true, 1, err
 	}
@@ -816,21 +822,22 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 		}
 		nextStage("cleanup_ms")
 		if !cleanupSafe {
-			fmt.Fprintf(streams.Stderr, "session-pressure: retained remote inputs/artifacts at %s; request key pressure-%s (completion not confirmed)\n", remote, job)
+			fmt.Fprintf(streams.Stderr, "session-pressure: retained remote inputs/artifacts at %s and %s; request key pressure-%s (completion not confirmed)\n", remote, artifactRoot, job)
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = conn.command(cleanupCtx, "5", target, "rm -rf -- "+shellQuote(remote)+" "+shellQuote(remote+".request")).Run()
+		_ = conn.command(cleanupCtx, "5", target, "rm -rf -- "+shellQuote(remote)+" "+shellQuote(remote+".request")+" "+shellQuote(artifactRoot)).Run()
 	}()
 	rel, _ := filepath.Rel(common, workdir)
 	// A focused package test asks for the runner's light lane (1 CPU, 1 GiB,
 	// 300 s) so it never queues behind a suite. The runner reruns it heavy if
 	// it outgrows the lane, so a wrong guess costs time, never a verdict.
 	lane, procs, memlimit, parallel := remoteLane(options)
-	command := remoteRunnerPrelude() + preflight + "cd " + shellQuote("./"+filepath.ToSlash(rel)) + " && " + remoteGoInvocation(lane, procs, memlimit, parallel, cleanGoflags, remoteBuildEnvironment(profile, remote), argv)
+	artifactPrep := remoteArtifactPrep(artifactRoot, output)
+	command := remoteRunnerPrelude() + preflight + artifactPrep + "cd " + shellQuote("./"+filepath.ToSlash(rel)) + " && " + remoteGoInvocation(lane, procs, memlimit, parallel, cleanGoflags, remoteBuildEnvironment(profile, artifactRoot), argv)
 	if output != "" {
-		command += remoteBuildArtifactSeal(remote, output)
+		command += remoteBuildArtifactSeal(artifactRoot, output)
 	}
 	// The canonical runner retains source inputs before durable submission.
 	// The command starts at the retained common root, preserving replacements.
@@ -869,9 +876,9 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 			return true, 1, err
 		}
 		defer os.Remove(f.Name())
-		fetch := ssh("cat -- " + shellQuote(remote+"/artifact.sha256") + " " + shellQuote(remote+"/artifact"))
+		fetch := ssh("cat -- " + shellQuote(artifactRoot+"/artifact.sha256") + " " + shellQuote(artifactRoot+"/artifact"))
 		fetch.Stderr = streams.Stderr
-		sum, err := fetchRemoteArtifact(fetch, remote+"/artifact", f)
+		sum, err := fetchRemoteArtifact(fetch, artifactRoot+"/artifact", f)
 		closeErr := f.Close()
 		if err != nil || closeErr != nil {
 			return true, 1, errors.Join(err, closeErr)

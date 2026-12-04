@@ -359,7 +359,7 @@ func remoteNodeRunnerCommand(plan remoteNodePlan, job string) string {
 	for i, arg := range plan.argv {
 		quoted[i] = shellQuote(arg)
 	}
-	private := "/srv/build/candidates/pressure-" + job + "/private"
+	private := "/srv/build/artifacts/pressure-" + job + "/private"
 	return check + "; R=$(pwd) && " +
 		"mkdir -p " + shellQuote(private+"/home") + " " + shellQuote(private+"/npm-cache") + " && " +
 		"export HOME=" + shellQuote(private+"/home") + " npm_config_cache=" + shellQuote(private+"/npm-cache") +
@@ -431,11 +431,12 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 		return conn.command(ctx, "8", target, command)
 	}
 	remote := "/srv/build/candidates/pressure-" + job
+	artifactRoot := "/srv/build/artifacts/pressure-" + job
 	requestDir := filepath.Join(dir, "remote-requests")
 	if err := os.MkdirAll(requestDir, 0o700); err != nil {
 		return 1, err
 	}
-	request, _ := json.Marshal(map[string]any{"host": policy.Host, "user": policy.User, "request_key": "pressure-" + job, "profile": remoteNodeProfile, "remote_path": remote, "started_at": started.UTC()})
+	request, _ := json.Marshal(map[string]any{"host": policy.Host, "user": policy.User, "request_key": "pressure-" + job, "profile": remoteNodeProfile, "remote_path": remote, "artifact_path": artifactRoot, "started_at": started.UTC()})
 	if err := atomicWrite(filepath.Join(requestDir, job+".json"), append(request, '\n'), 0o600); err != nil {
 		return 1, err
 	}
@@ -479,7 +480,7 @@ func runRemoteNodeWork(dir string, policy RemoteWorkPolicy, plan remoteNodePlan,
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = conn.command(cleanupCtx, "5", target, "rm -rf -- "+shellQuote(remote)+" "+shellQuote(remote+".request")).Run()
+		_ = conn.command(cleanupCtx, "5", target, "rm -rf -- "+shellQuote(remote)+" "+shellQuote(remote+".request")+" "+shellQuote(artifactRoot)).Run()
 	}()
 	command := remoteNodeRunnerCommand(plan, job)
 	command = "env NCD_RUNNER_FRAMED=1 NCD_RUNNER_CLASS=heavy" + remoteDeliveryLineage(os.Getenv) + " NCD_RUNNER_KEY=" + shellQuote("pressure-"+job) +

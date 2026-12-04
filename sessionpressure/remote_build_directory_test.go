@@ -116,6 +116,31 @@ func TestRemoteBuildDirectoryArgv(t *testing.T) {
 	}
 }
 
+func TestRemoteArtifactRootUsesSandboxWritableArtifactsDir(t *testing.T) {
+	root := remoteArtifactRoot("abc123")
+	if root != "/srv/build/artifacts/pressure-abc123" {
+		t.Fatalf("remoteArtifactRoot = %q, want /srv/build/artifacts/pressure-abc123", root)
+	}
+	if strings.HasPrefix(root, "/srv/build/candidates/") {
+		t.Fatalf("artifact root must not live under /srv/build/candidates (0700 builder-owned in sandbox): %q", root)
+	}
+	if got := remoteArtifactPrep(root, ""); got != "" {
+		t.Fatalf("expected empty prep when output is empty, got %q", got)
+	}
+	prep := remoteArtifactPrep(root, "./bin/tool")
+	if prep != "mkdir -p '/srv/build/artifacts/pressure-abc123' && " {
+		t.Fatalf("remoteArtifactPrep = %q", prep)
+	}
+	seal := remoteBuildArtifactSeal(root, "./bin/tool")
+	if !strings.Contains(seal, "'/srv/build/artifacts/pressure-abc123/artifact'") || strings.Contains(seal, "/srv/build/candidates/") {
+		t.Fatalf("seal should target artifact root, got %q", seal)
+	}
+	dirSeal := remoteBuildArtifactSeal(root, "./bin/")
+	if !strings.Contains(dirSeal, "'/srv/build/artifacts/pressure-abc123/outputs.tar.gz'") || strings.Contains(dirSeal, "/srv/build/candidates/") {
+		t.Fatalf("directory seal should target artifact root, got %q", dirSeal)
+	}
+}
+
 // Same source and production profile on each explicitly selected active host.
 // The artifacts are retained for checksum-verified execution on the Mac.
 func TestRemoteBuildDirectoryOnEnrolledRunner(t *testing.T) {

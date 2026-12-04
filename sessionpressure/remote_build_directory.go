@@ -21,6 +21,26 @@ const remoteBuildDirectoryManifest = ".checksums"
 // the command's single source snapshot, request identity and selected host.
 func remoteBuildDirectory(output string) bool { return strings.HasSuffix(output, "/") }
 
+// remoteArtifactRoot returns the sandbox-writable output root on the runner for
+// one session-pressure job. Under gaterunner's systemd candidate sandbox, the
+// job runs as an unprivileged pool user whose copied worktree lives under
+// /srv/build/scheduler/work while /srv/build/candidates/pressure-<job> stays
+// 0700 builder-owned. /srv/build/artifacts is ACL-writable by every pool user,
+// mounted ReadWritePaths, and chowned back to builder on job exit.
+func remoteArtifactRoot(job string) string {
+	return "/srv/build/artifacts/pressure-" + job
+}
+
+// remoteArtifactPrep creates the job's artifact root inside the candidate
+// sandbox before the build runs so the pool user owns the directory during the
+// run and run-job's cand_return reclaims it back to builder afterward.
+func remoteArtifactPrep(artifactRoot, output string) string {
+	if output == "" {
+		return ""
+	}
+	return "mkdir -p " + shellQuote(artifactRoot) + " && "
+}
+
 func remoteBuildArtifactSeal(remote, output string) string {
 	artifact := remote + "/artifact"
 	if remoteBuildDirectory(output) {
