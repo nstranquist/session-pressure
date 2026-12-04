@@ -197,15 +197,16 @@ func (c *Cache) withLockWithin(limit time.Duration, fn func() error) error {
 	return fn()
 }
 
+// atomicWrite publishes a small rebuildable metadata file via temp write,
+// close, and rename without fsync (matching cmd/go/internal/cache). get()
+// rejects any truncated or malformed JSON as a cache miss.
 func atomicWrite(path string, raw []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".write-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.Write(raw); err == nil {
-		err = f.Sync()
-	}
+	_, err = f.Write(raw)
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -308,9 +309,9 @@ func (c *Cache) putReader(req Request, body io.Reader) Response {
 	if err == nil && n != req.BodySize {
 		err = fmt.Errorf("body size mismatch: expected %d, received %d", req.BodySize, n)
 	}
-	if err == nil {
-		err = f.Sync()
-	}
+	// Objects are rebuildable build-cache artifacts, so skip per-file fsync
+	// like cmd/go/internal/cache and rely on close + atomic link/rename plus
+	// size validation in get().
 	closeErr := f.Close()
 	if err != nil {
 		return fail(err)
@@ -326,6 +327,7 @@ func (c *Cache) putReader(req Request, body io.Reader) Response {
 		return fail(fmt.Errorf("cache is closed"))
 	}
 	needsEvict := false
+	fallbackPath := f.Name()
 	err = c.withLock(func() error {
 		if err := c.openIndexLocked(); err != nil {
 			return err
@@ -342,8 +344,19 @@ func (c *Cache) putReader(req Request, body io.Reader) Response {
 		if err := c.recordPut(indexEntry{Key: key, Size: n, Access: now}, action); err != nil {
 			return err
 		}
-		if err := os.Link(f.Name(), c.objectPath(key)); err != nil && !os.IsExist(err) {
-			return err
+		objPath := c.objectPath(key)
+		if err := os.Link(f.Name(), objPath); err != nil {
+			if !os.IsExist(err) {
+				return err
+			}
+			// Self-heal a leftover object with mismatched size (for example
+			// after sudden power loss) so subsequent gets do not miss forever.
+			if info, statErr := os.Stat(objPath); statErr != nil || info.Size() != n {
+				if err := os.Rename(f.Name(), objPath); err != nil {
+					return err
+				}
+				fallbackPath = objPath
+			}
 		}
 		if _, err = c.pin(key); err != nil {
 			return err
@@ -352,18 +365,17 @@ func (c *Cache) putReader(req Request, body io.Reader) Response {
 			return err
 		}
 		needsEvict = c.needsEvictLocked()
-		resp = Response{ID: req.ID, DiskPath: c.objectPath(key), Size: n, OutputID: req.OutputID, Time: &meta.PutAt}
+		resp = Response{ID: req.ID, DiskPath: objPath, Size: n, OutputID: req.OutputID, Time: &meta.PutAt}
 		return nil
 	})
 	if err != nil {
-		// The object body is already complete and fsynced in this
-		// client's pin directory. If the shared journal could not be
-		// updated (lock contention, journal fault), serve the object
-		// unindexed instead of failing the build: this caller gets
-		// its file, later lookups simply miss. The pin directory is
-		// removed at Close, which bounds the unindexed file's life.
+		// The object body is already complete and closed (in this client's pin
+		// directory, or moved into objects/ during self-heal). If the shared
+		// index could not be updated (lock contention, index fault), serve the
+		// object instead of failing the build: this caller gets its file, later
+		// lookups simply miss.
 		keepTemp = true
-		return Response{ID: req.ID, DiskPath: f.Name(), Size: n, OutputID: req.OutputID, Time: &meta.PutAt}
+		return Response{ID: req.ID, DiskPath: fallbackPath, Size: n, OutputID: req.OutputID, Time: &meta.PutAt}
 	}
 	c.putsSinceEvict += n
 	if needsEvict {

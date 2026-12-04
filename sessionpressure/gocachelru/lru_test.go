@@ -247,6 +247,51 @@ func TestRecoverAbandonedPins(t *testing.T) {
 		t.Fatalf("shared object lost on abandoned pin sweep: %v", err)
 	}
 }
+func TestCacheGetMissesOnCorruptActionAndHealsTruncatedObject(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	actionID := []byte("action-heal")
+	body := []byte("compiled-artifact-payload")
+	first := c.put(Request{ID: 1, ActionID: actionID, OutputID: []byte("out-1"), BodySize: int64(len(body))}, body)
+	if first.Err != "" {
+		t.Fatal(first.Err)
+	}
+
+	// Simulate a truncated object file (for example after sudden power loss).
+	if err := os.WriteFile(first.DiskPath, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.get(Request{ID: 2, ActionID: actionID}); !got.Miss {
+		t.Fatalf("expected miss on truncated object, got %+v", got)
+	}
+
+	// Re-putting the exact same content must atomically replace the truncated object.
+	healed := c.put(Request{ID: 3, ActionID: actionID, OutputID: []byte("out-1"), BodySize: int64(len(body))}, body)
+	if healed.Err != "" {
+		t.Fatalf("heal put failed: %s", healed.Err)
+	}
+	got := c.get(Request{ID: 4, ActionID: actionID})
+	if got.Miss || got.Size != int64(len(body)) {
+		t.Fatalf("expected hit after heal, got %+v", got)
+	}
+	data, err := os.ReadFile(got.DiskPath)
+	if err != nil || string(data) != string(body) {
+		t.Fatalf("healed object bytes = %q err=%v, want %q", data, err, body)
+	}
+
+	// Zero-filled or truncated action metadata must also degrade cleanly to a miss.
+	if err := os.WriteFile(c.actionPath(actionID), make([]byte, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.get(Request{ID: 5, ActionID: actionID}); !got.Miss {
+		t.Fatalf("expected miss on zeroed action metadata, got %+v", got)
+	}
+}
 func BenchmarkCachePut(b *testing.B) {
 	c, err := New(b.TempDir(), 16<<20)
 	if err != nil {
