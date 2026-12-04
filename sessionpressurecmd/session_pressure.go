@@ -441,6 +441,7 @@ func cmdSessionPressureStatus(g *Flags, args []string) int {
 		payload["coverage_error"] = repoRootErr.Error()
 	}
 	text := ""
+	sampleFailed := false
 	if live {
 		sampleCtx, sampleCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		snapshot, sampleErr := SampleSnapshot(sampleCtx, runtime.sampler, runtime.policy)
@@ -475,6 +476,7 @@ func cmdSessionPressureStatus(g *Flags, args []string) int {
 		} else {
 			payload["sample_error"] = sampleErr.Error()
 			text = "live_sample_error=" + strconv.Quote(sampleErr.Error())
+			sampleFailed = true
 			ok = false
 			payload["ok"] = false
 		}
@@ -505,11 +507,25 @@ func cmdSessionPressureStatus(g *Flags, args []string) int {
 		text += " recovery_hint_error=" + strconv.Quote(recoveryErr.Error())
 	}
 	text += "\n"
+	return emitPressureStatusReport(g, payload, text, ok, sampleFailed || recoveryErr != nil)
+}
+
+// emitPressureStatusReport emits a completed status report while keeping exit
+// code 1 on non-ok health or pending recovery hints. When no runtime error
+// prevented gathering or writing the report, telemetry classifies exit 1 as
+// expected_negative (gate_not_satisfied) instead of command_failure.
+func emitPressureStatusReport(g *Flags, payload any, text string, ok, runtimeFailed bool) int {
 	exit := 0
 	if !ok {
 		exit = 1
 	}
-	return emitPressure(g, payload, text, exit)
+	if err := emitPressureOutput(g, payload, text); err != nil {
+		return sessionPressureError(err.Error(), 1)
+	}
+	if g != nil && exit != 0 && !runtimeFailed {
+		g.gateNotSatisfied = true
+	}
+	return exit
 }
 
 type pressureCompactLaunchdStatus struct {
@@ -1211,11 +1227,7 @@ func cmdSessionPressureMonitor(g *Flags, args []string) int {
 		defer statusCancel()
 		status := manager.Status(statusCtx)
 		payload := map[string]any{"ok": status.OK, "action": "monitor.status", "launchd": status}
-		exit := 0
-		if !status.OK {
-			exit = 1
-		}
-		return emitPressure(g, payload, fmt.Sprintf("%s installed=%v loaded=%v pid=%d plist=%s\n", status.Label, status.Installed, status.Loaded, status.PID, status.PlistPath), exit)
+		return emitPressureStatusReport(g, payload, fmt.Sprintf("%s installed=%v loaded=%v pid=%d plist=%s\n", status.Label, status.Installed, status.Loaded, status.PID, status.PlistPath), status.OK, false)
 	case "uninstall":
 		if len(args) != 0 {
 			return sessionPressureError("monitor uninstall accepts no arguments", 2)
