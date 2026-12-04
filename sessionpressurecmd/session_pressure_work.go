@@ -80,9 +80,10 @@ the default auto placement rejects ineligible Go work while remote routing is en
 Use --placement remote to require remote execution. Disabled routing and unsupported
 commands fail before local admission; this option never falls back to the Mac.
 On macOS, test and express-test runs get TMPDIR on a RAM disk, a directory that
-is removed when the run ends; GOTMPDIR stays on the caller's temp directory. A
-run keeps its own TMPDIR when the caller set one that is not the system default,
-while the swap thrash latch is set, or with SESSION_PRESSURE_TEST_TMPDIR=inherit.
+is removed when the run ends, and GOTMPDIR is removed so that Go temp files go
+there too. A run keeps its own TMPDIR and GOTMPDIR when the caller set either one
+to a directory that is not a system temp directory, while the swap thrash latch
+is set, or with SESSION_PRESSURE_TEST_TMPDIR=inherit.
 work_limits.test_tmpdir "inherit" turns the RAM disk off for the host.
 Use --priority for an audited agent self-priority request. It appends behind any
 operator-pinned sequence. By default it changes queue order only. If
