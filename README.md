@@ -170,12 +170,20 @@ directory, so Go temp files go to the lease directory too: test temp
 directories and the go command's build files. Build files take memory there
 until the run ends.
 
-Files on the RAM disk take memory, and the RAM disk keeps the memory of the
-most data it held at once. Its size is capped at a share of physical memory.
-When the last test run out finds it past the reclaim size, it detaches the
-RAM disk, and the next test run creates a new one. While the swap thrash
-latch is set, new test runs keep the caller's `TMPDIR` and the last run out
-detaches the RAM disk at any size.
+Files on the RAM disk take memory. APFS on a RAM disk does not give back the
+memory of deleted files, so create and delete churn grows its memory toward
+its full size even while it holds little data. Its size is capped at a share
+of physical memory. When the last test run out finds it past the reclaim
+size, it detaches the RAM disk, and the next test run creates a new one.
+
+While test runs overlap there is no last run out, so the RAM disk has
+generations. A run that leaves a RAM disk past the reclaim size while other
+runs still use it retires that generation: new test runs start the next
+generation on a new RAM disk (the same mount point with `-N` after it), and
+the last run out of the retired generation detaches it at any size. At most
+three generations are mounted at once. While the swap thrash latch is set,
+new test runs keep the caller's `TMPDIR` and the last run out detaches the
+RAM disk at any size.
 
 A test that writes more temp data than the RAM disk holds, or that must keep
 its files on disk, keeps its own `TMPDIR`:
@@ -190,7 +198,8 @@ its files on disk, keeps its own `TMPDIR`:
 If the RAM disk cannot be used, the run keeps the caller's `TMPDIR` and says
 so on stderr. Started work events record `tmpdir_placement` and
 `tmpdir_reason`, and product telemetry records `session.pressure.test_tmpdir`
-for each placement and for each time the last run out checks the RAM disk.
+for each placement, for each time the last run out checks the RAM disk, and
+for each generation that a run retires, with the generation number.
 
 ### Override beyond capacity
 

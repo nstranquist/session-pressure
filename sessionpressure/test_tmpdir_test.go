@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,65 +18,89 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fakeTestVolume is a TestVolume whose RAM disk and mount check are in
-// memory.
+// fakeTestVolume is a TestVolume whose RAM disks and mount checks are in
+// memory. Calls name generation N > 0 as "create-N" and "detach-N".
 type fakeTestVolume struct {
 	*TestVolume
 	mu          sync.Mutex
-	mounted     bool
+	mounts      map[string]bool
 	calls       []string
 	createErr   error
 	detachErr   error
 	mountOnly   bool // create succeeds but the mount never appears
 	resident    int64
+	residentAt  map[string]int64 // per mount point; resident otherwise
 	residentErr error
 	creates     int
 }
 
 func newFakeTestVolume(t *testing.T) *fakeTestVolume {
 	t.Helper()
-	fake := &fakeTestVolume{}
+	fake := &fakeTestVolume{mounts: map[string]bool{}, residentAt: map[string]int64{}}
 	fake.TestVolume = &TestVolume{
 		Dir: t.TempDir(), MountPoint: filepath.Join(t.TempDir(), "mount"),
 		LockTimeout: 2 * time.Second, ReclaimBytes: 100 << 20, StaleLease: time.Hour, Now: time.Now,
 		Create: func(_ context.Context, mountPoint string) error {
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			fake.calls = append(fake.calls, "create")
+			label, ok := fake.generationLabel(mountPoint)
+			if !ok {
+				return errors.New("create at the wrong mount point " + mountPoint)
+			}
+			fake.calls = append(fake.calls, "create"+label)
 			fake.creates++
 			if fake.createErr != nil {
 				return fake.createErr
 			}
-			if mountPoint != fake.mountPoint() {
-				return errors.New("create at the wrong mount point " + mountPoint)
-			}
 			if !fake.mountOnly {
-				fake.mounted = true
+				fake.mounts[mountPoint] = true
 			}
 			return nil
 		},
 		Detach: func(_ context.Context, mountPoint string) error {
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			fake.calls = append(fake.calls, "detach")
+			label, _ := fake.generationLabel(mountPoint)
+			fake.calls = append(fake.calls, "detach"+label)
 			if fake.detachErr != nil {
 				return fake.detachErr
 			}
-			fake.mounted = false
+			fake.mounts[mountPoint] = false
 			return nil
 		},
 		Mounted: func(mountPoint string) bool {
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			return fake.mounted && mountPoint == fake.mountPoint()
+			return fake.mounts[mountPoint]
 		},
-		Resident: func(string) (int64, error) {
+		Resident: func(mountPoint string) (int64, error) {
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
+			if size, ok := fake.residentAt[mountPoint]; ok {
+				return size, fake.residentErr
+			}
 			return fake.resident, fake.residentErr
 		},
 	}
 	return fake
+}
+
+// generationLabel is "" for generation 0 and "-N" for generation N.
+func (fake *fakeTestVolume) generationLabel(mountPoint string) (string, bool) {
+	if mountPoint == fake.MountPoint {
+		return "", true
+	}
+	rest, ok := strings.CutPrefix(mountPoint, fake.MountPoint+"-")
+	if _, err := strconv.ParseInt(rest, 10, 64); !ok || err != nil {
+		return "", false
+	}
+	return "-" + rest, true
+}
+
+func (fake *fakeTestVolume) setMounted(mountPoint string, mounted bool) {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	fake.mounts[mountPoint] = mounted
 }
 
 func (fake *fakeTestVolume) callList() string {
@@ -82,6 +108,11 @@ func (fake *fakeTestVolume) callList() string {
 	defer fake.mu.Unlock()
 	return strings.Join(fake.calls, ",")
 }
+
+// Generation 0 paths, for the tests from before generations.
+func (volume *TestVolume) mountPoint() string           { return volume.mountPointFor(0) }
+func (volume *TestVolume) lockPath() string             { return volume.lockPathFor(0) }
+func (volume *TestVolume) ownerPath(name string) string { return volume.ownerPathFor(0, name) }
 
 func TestTestTmpdirDecision(t *testing.T) {
 	userTemp := "TMPDIR=/var/folders/zz/abcdefghijklmnopqrstuvwx0000gn/T/"
@@ -210,9 +241,7 @@ func TestTestVolumeReclaimUnderMemoryPressureAndFailures(t *testing.T) {
 	t.Run("not mounted runs no reclaim", func(t *testing.T) {
 		fake := newFakeTestVolume(t)
 		lease := acquire(t, fake)
-		fake.mu.Lock()
-		fake.mounted = false
-		fake.mu.Unlock()
+		fake.setMounted(fake.mountPoint(), false)
 		reclaim, err := lease.Release(true)
 		if err != nil || reclaim.Ran || reclaim.Reason() != "" || fake.callList() != "create" {
 			t.Fatalf("%+v %v calls %q", reclaim, err, fake.callList())
@@ -729,7 +758,7 @@ func TestSuppressVolumeDaemonsCreatesMarkers(t *testing.T) {
 func TestStaticTestVolumeSkipsMemoryPressureAndNeverDetaches(t *testing.T) {
 	fake := newFakeTestVolume(t)
 	fake.Static = true
-	fake.mounted = true
+	fake.setMounted(fake.mountPoint(), true)
 	detached := false
 	fake.Detach = func(context.Context, string) error {
 		detached = true
@@ -866,7 +895,7 @@ func TestTestVolumeReclaimSweepsDeadOwnerBeforeStaleCutoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		if pid > 0 {
-			fake.recordLeaseOwner(name, pid)
+			fake.recordLeaseOwner(0, name, pid)
 		}
 		return dir
 	}
@@ -876,7 +905,7 @@ func TestTestVolumeReclaimSweepsDeadOwnerBeforeStaleCutoff(t *testing.T) {
 	liveOwner := makeLeftover("110000000003", 20*time.Minute, 101)
 	unmarked := makeLeftover("abcd00000004", 20*time.Minute, 0)
 	// Also leave a dangling PID marker whose directory is already gone.
-	fake.recordLeaseOwner("000000000099", 999)
+	fake.recordLeaseOwner(0, "000000000099", 999)
 
 	reclaim, err := lease.Release(false)
 	if err != nil || reclaim.SweptDirs != 1 || reclaim.Reason() != TestVolumeReclaimStaleDirs {
@@ -901,5 +930,253 @@ func TestTestVolumeReclaimSweepsDeadOwnerBeforeStaleCutoff(t *testing.T) {
 func TestDefaultTestVolumeReclaimCapIs512MiB(t *testing.T) {
 	if testVolumeReclaimBytes != 512<<20 {
 		t.Fatalf("testVolumeReclaimBytes = %d, want %d", testVolumeReclaimBytes, 512<<20)
+	}
+}
+
+func newRotatingFakeTestVolume(t *testing.T) *fakeTestVolume {
+	t.Helper()
+	fake := newFakeTestVolume(t)
+	fake.Rotate = true
+	fake.RotateCheck = time.Nanosecond
+	return fake
+}
+
+func (fake *fakeTestVolume) setResidentAt(mountPoint string, size int64) {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	fake.residentAt[mountPoint] = size
+}
+
+func mustAcquire(t *testing.T, fake *fakeTestVolume, id string) (*TestTmpdirLease, string) {
+	t.Helper()
+	lease, reason, err := fake.Acquire(context.Background(), id)
+	if err != nil {
+		t.Fatalf("acquire %s: reason=%q err=%v", id, reason, err)
+	}
+	return lease, reason
+}
+
+// While leases overlap there is no last lease out. A lease that leaves a
+// generation past the reclaim size retires it: new leases start the next
+// generation on a new RAM disk, and the last lease out of the retired one
+// detaches it at any size.
+func TestTestVolumeRotatesWhileLeasesOverlap(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	first, reason := mustAcquire(t, fake, "aaaaaaaaaaa1")
+	if reason != TestTmpdirReasonCreated || first.Generation != 0 || first.Dir != filepath.Join(fake.MountPoint, "aaaaaaaaaaa1") {
+		t.Fatalf("first lease %+v reason %q", first, reason)
+	}
+	second, _ := mustAcquire(t, fake, "aaaaaaaaaaa2")
+	third, _ := mustAcquire(t, fake, "aaaaaaaaaaa3")
+
+	// At the reclaim size the generation stays current.
+	fake.resident = 100 << 20
+	reclaim, err := third.Release(false)
+	if err != nil || reclaim.Ran || reclaim.Rotation.Reason != "" || fake.currentGeneration() != 0 {
+		t.Fatalf("release at the cap: %+v %v gen %d", reclaim, err, fake.currentGeneration())
+	}
+
+	fake.resident = 200 << 20
+	reclaim, err = second.Release(false)
+	want := TestVolumeRotation{Reason: TestVolumeRotateOverCap, Generation: 0, ResidentMB: 200}
+	if err != nil || reclaim.Ran || reclaim.Rotation != want || fake.currentGeneration() != 1 {
+		t.Fatalf("release past the cap: %+v %v gen %d", reclaim, err, fake.currentGeneration())
+	}
+
+	// Generation 0 still has a lease; a new lease starts generation 1.
+	fourth, reason := mustAcquire(t, fake, "aaaaaaaaaaa4")
+	if reason != TestTmpdirReasonCreated || fourth.Generation != 1 || fourth.Dir != filepath.Join(fake.MountPoint+"-1", "aaaaaaaaaaa4") {
+		t.Fatalf("lease after rotation %+v reason %q", fourth, reason)
+	}
+	if _, err := os.Stat(first.Dir); err != nil {
+		t.Fatalf("rotation touched a live lease on the retired generation: %v", err)
+	}
+
+	fake.setResidentAt(fake.MountPoint, 1<<20)
+	reclaim, err = first.Release(false)
+	if err != nil || !reclaim.Ran || !reclaim.Retired || !reclaim.Detached || reclaim.Generation != 0 || reclaim.Reason() != TestVolumeReclaimRetired {
+		t.Fatalf("last lease out of the retired generation: %+v %v", reclaim, err)
+	}
+	if calls := fake.callList(); calls != "create,create-1,detach" {
+		t.Fatalf("volume calls %q", calls)
+	}
+	// Generation 0 keeps its lock file, which builds from before
+	// generations still use.
+	if _, err := os.Stat(fake.lockPath()); err != nil {
+		t.Fatalf("generation 0 lock file: %v", err)
+	}
+
+	fake.setResidentAt(fake.MountPoint+"-1", 1<<20)
+	reclaim, err = fourth.Release(false)
+	if err != nil || !reclaim.Ran || reclaim.Retired || reclaim.Detached || reclaim.Generation != 1 || reclaim.Reason() != TestVolumeReclaimKept {
+		t.Fatalf("last lease out of the current generation: %+v %v", reclaim, err)
+	}
+}
+
+// When the most RAM disks allowed are mounted, the current generation stays
+// current and grows; its last lease out still detaches it past the size.
+func TestTestVolumeRotationStopsAtTheGenerationCap(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	fake.MaxGenerations = 1
+	first, _ := mustAcquire(t, fake, "aaaaaaaaaaa1")
+	second, _ := mustAcquire(t, fake, "aaaaaaaaaaa2")
+	fake.resident = 200 << 20
+	reclaim, err := second.Release(false)
+	if err != nil || reclaim.Rotation.Reason != TestVolumeRotateGenerationCap || reclaim.Rotation.ResidentMB != 200 || fake.currentGeneration() != 0 {
+		t.Fatalf("release at the generation cap: %+v %v gen %d", reclaim, err, fake.currentGeneration())
+	}
+	reclaim, err = first.Release(false)
+	if err != nil || !reclaim.Detached || reclaim.Retired || reclaim.Reason() != TestVolumeReclaimOverCap {
+		t.Fatalf("last lease out: %+v %v", reclaim, err)
+	}
+}
+
+// One memory check for each RotateCheck interval, whatever the lease count.
+func TestTestVolumeRotationChecksOncePerInterval(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	fake.RotateCheck = time.Hour
+	checks := 0
+	resident := fake.Resident
+	fake.Resident = func(mountPoint string) (int64, error) {
+		checks++
+		return resident(mountPoint)
+	}
+	first, _ := mustAcquire(t, fake, "aaaaaaaaaaa1")
+	second, _ := mustAcquire(t, fake, "aaaaaaaaaaa2")
+	third, _ := mustAcquire(t, fake, "aaaaaaaaaaa3")
+	fake.resident = 1 << 20
+	if reclaim, _ := third.Release(false); reclaim.Rotation.Reason != "" || checks != 1 {
+		t.Fatalf("first check: %+v checks %d", reclaim, checks)
+	}
+	fake.resident = 200 << 20
+	if reclaim, _ := second.Release(false); reclaim.Rotation.Reason != "" || checks != 1 || fake.currentGeneration() != 0 {
+		t.Fatalf("a second check ran inside the interval: %+v checks %d", reclaim, checks)
+	}
+	if reclaim, _ := first.Release(false); !reclaim.Detached || reclaim.Reason() != TestVolumeReclaimOverCap {
+		t.Fatalf("last lease out: %+v", reclaim)
+	}
+}
+
+// A process that read the generation before another lease retired it makes
+// no lease there and creates nothing there. When no lease holds the retired
+// generation it detaches it, and Acquire goes on to the new generation.
+func TestTestVolumeAcquireLeavesARetiredGeneration(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	fake.resident = 1 << 20
+	lease, _ := mustAcquire(t, fake, "aaaaaaaaaaa1")
+	if reclaim, err := lease.Release(false); err != nil || reclaim.Detached {
+		t.Fatalf("small last lease out: %+v %v", reclaim, err)
+	}
+	if retired, err := fake.retireGeneration(0); !retired || err != nil {
+		t.Fatalf("retire generation 0: %v %v", retired, err)
+	}
+	if retired, err := fake.retireGeneration(0); retired || err != nil {
+		t.Fatalf("generation 0 was retired twice: %v %v", retired, err)
+	}
+	got, _, retired, err := fake.acquireGeneration(context.Background(), 0, "aaaaaaaaaaa2", time.Now().Add(time.Second))
+	if got != nil || !retired || err != nil {
+		t.Fatalf("acquire on a retired generation: %+v %v %v", got, retired, err)
+	}
+	if calls := fake.callList(); calls != "create,detach" {
+		t.Fatalf("volume calls %q", calls)
+	}
+	if _, err := os.Stat(filepath.Join(fake.MountPoint, "aaaaaaaaaaa2")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a lease dir was made on a retired generation: %v", err)
+	}
+	next, reason := mustAcquire(t, fake, "aaaaaaaaaaa3")
+	if next.Generation != 1 || reason != TestTmpdirReasonCreated {
+		t.Fatalf("acquire after retirement: %+v %q", next, reason)
+	}
+	// A retired generation is never created again.
+	fake.setMounted(fake.MountPoint, false)
+	if _, _, retired, _ := fake.acquireGeneration(context.Background(), 0, "aaaaaaaaaaa4", time.Now().Add(time.Second)); !retired {
+		t.Fatal("acquire on an unmounted retired generation did not leave it")
+	}
+	if calls := fake.callList(); calls != "create,detach,create-1" {
+		t.Fatalf("a retired generation was created again: %q", calls)
+	}
+}
+
+// A lease that was killed leaves its retired generation mounted with no lease
+// on it. The next reclaim of any generation detaches it, and forgets retired
+// generations that were never mounted.
+func TestTestVolumeReclaimDetachesRetiredGenerationsWithoutLeases(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	fake.resident = 1 << 20
+	killed, _ := mustAcquire(t, fake, "aaaaaaaaaaa1")
+	if _, err := fake.retireGeneration(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = killed.lock.Close() // the process died; its lease directory stays
+	if err := os.WriteFile(fake.lockPathFor(1), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fake.retireGeneration(1); err != nil {
+		t.Fatal(err)
+	}
+	lease, _ := mustAcquire(t, fake, "aaaaaaaaaaa2")
+	if lease.Generation != 2 {
+		t.Fatalf("lease generation %d, want 2", lease.Generation)
+	}
+	reclaim, err := lease.Release(false)
+	if err != nil || reclaim.Detached || reclaim.RetiredDetached != 1 || reclaim.Reason() != TestVolumeReclaimKept {
+		t.Fatalf("reclaim %+v %v", reclaim, err)
+	}
+	if calls := fake.callList(); calls != "create,create-2,detach" {
+		t.Fatalf("volume calls %q", calls)
+	}
+	if _, err := os.Stat(fake.lockPathFor(1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file of a retired, never mounted generation kept: %v", err)
+	}
+	if _, err := os.Stat(fake.lockPath()); err != nil {
+		t.Fatalf("generation 0 lock file removed: %v", err)
+	}
+
+	// A retired generation that a lease still holds is left alone.
+	holder, _ := mustAcquire(t, fake, "aaaaaaaaaaa3")
+	if _, err := fake.retireGeneration(2); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := mustAcquire(t, fake, "aaaaaaaaaaa4")
+	if reclaim, _ := other.Release(false); reclaim.RetiredDetached != 0 || strings.Contains(fake.callList(), "detach-2") {
+		t.Fatalf("a held retired generation was detached: %+v calls %q", reclaim, fake.callList())
+	}
+	if reclaim, _ := holder.Release(false); !reclaim.Detached || reclaim.Reason() != TestVolumeReclaimRetired {
+		t.Fatalf("holder release: %+v", reclaim)
+	}
+}
+
+// The run reports each rotation, and each lease and reclaim carries its
+// generation.
+func TestPrepareTestTmpdirReportsRotation(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	var reports []TestTmpdirReport
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, func(report TestTmpdirReport) {
+		reports = append(reports, report)
+	})
+	base := []string{"TMPDIR=/private/tmp"}
+	var stderr bytes.Buffer
+	first := prepareTestTmpdir(coordinator, WorkClassTest, "aaaaaaaaaaa1", base, &stderr)
+	second := prepareTestTmpdir(coordinator, WorkClassTest, "aaaaaaaaaaa2", base, &stderr)
+	fake.resident = 200 << 20
+	second.release(coordinator, &stderr)
+	third := prepareTestTmpdir(coordinator, WorkClassTest, "aaaaaaaaaaa3", base, &stderr)
+	fake.setResidentAt(fake.MountPoint, 300<<20)
+	first.release(coordinator, &stderr)
+	fake.setResidentAt(fake.MountPoint+"-1", 1<<20)
+	third.release(coordinator, &stderr)
+	got := make([]string, 0, len(reports))
+	for _, report := range reports {
+		got = append(got, fmt.Sprintf("%s/%s/g%d/%dMB", report.Action, report.Reason, report.Generation, report.ResidentMB))
+	}
+	want := []string{
+		"lease/created/g0/0MB", "lease/mounted/g0/0MB",
+		"rotate/over_cap/g0/200MB",
+		"lease/created/g1/0MB",
+		"reclaim/retired/g0/300MB",
+		"reclaim/kept/g1/1MB",
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") || stderr.Len() != 0 {
+		t.Fatalf("reports %v, want %v (stderr %q)", got, want, stderr.String())
 	}
 }

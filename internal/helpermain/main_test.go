@@ -79,19 +79,35 @@ func TestRunWorkCommandReportsOwnUsageError(t *testing.T) {
 func TestTestTmpdirAttrsAreClosedAndPerAction(t *testing.T) {
 	lease := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
 		Action: sessionpressure.TestTmpdirActionLease, Placement: sessionpressure.TestTmpdirIsolated,
-		Reason: sessionpressure.TestTmpdirReasonCreated, SetupMilliseconds: 650,
+		Reason: sessionpressure.TestTmpdirReasonCreated, SetupMilliseconds: 650, Generation: 3,
 	})
-	if len(lease) != 4 || lease["placement"] != "isolated" || lease["reason"] != "created" || lease["setup_ms"] != int64(650) {
+	if len(lease) != 5 || lease["placement"] != "isolated" || lease["reason"] != "created" || lease["setup_ms"] != int64(650) || lease["generation"] != int64(3) {
 		t.Fatalf("lease attrs %v", lease)
 	}
-	reclaim := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
-		Action: sessionpressure.TestTmpdirActionReclaim, Reason: sessionpressure.TestVolumeReclaimOverCap,
-		ResidentMB: 1500, SweptDirs: 2, Detached: true,
+	// Only an isolated lease is on a generation.
+	caller := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
+		Action: sessionpressure.TestTmpdirActionLease, Placement: sessionpressure.TestTmpdirCaller,
+		Reason: sessionpressure.TestTmpdirReasonCallerTmpdir,
 	})
-	if len(reclaim) != 5 || reclaim["resident_mb"] != int64(1500) || reclaim["swept_dirs"] != 2 || reclaim["detached"] != true {
+	if _, ok := caller["generation"]; ok || len(caller) != 4 {
+		t.Fatalf("caller lease attrs %v", caller)
+	}
+	reclaim := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
+		Action: sessionpressure.TestTmpdirActionReclaim, Reason: sessionpressure.TestVolumeReclaimRetired,
+		ResidentMB: 1500, SweptDirs: 2, Detached: true, Generation: 2, RetiredDetached: 1,
+	})
+	if len(reclaim) != 7 || reclaim["resident_mb"] != int64(1500) || reclaim["swept_dirs"] != 2 || reclaim["detached"] != true ||
+		reclaim["generation"] != int64(2) || reclaim["retired_detached"] != 1 || reclaim["reason"] != "retired" {
 		t.Fatalf("reclaim attrs %v", reclaim)
 	}
-	for _, attrs := range []map[string]any{lease, reclaim} {
+	rotate := testTmpdirAttrs(sessionpressure.TestTmpdirReport{
+		Action: sessionpressure.TestTmpdirActionRotate, Reason: sessionpressure.TestVolumeRotateOverCap,
+		ResidentMB: 600, Generation: 4,
+	})
+	if len(rotate) != 4 || rotate["resident_mb"] != int64(600) || rotate["generation"] != int64(4) || rotate["reason"] != "over_cap" {
+		t.Fatalf("rotate attrs %v", rotate)
+	}
+	for _, attrs := range []map[string]any{lease, caller, reclaim, rotate} {
 		for key, value := range attrs {
 			if text, ok := value.(string); ok && strings.ContainsAny(text, "/=") {
 				t.Fatalf("attr %s carries a path or a value: %q", key, text)

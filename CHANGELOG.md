@@ -15,20 +15,26 @@
   caller's temp directory, which kept Go test temp files off the RAM disk.)
   A `GOTMPDIR` that the caller chose keeps the caller's temp directories, as
   a caller `TMPDIR` does, with the reason `caller_gotmpdir`. The directory is
-  removed when the run ends. The RAM disk keeps the memory of the most data
-  it held at once, so the last run out removes lease directories that killed
-  runs left behind and detaches the RAM disk past the reclaim size, or at any
-  size while the swap thrash latch is set; the next test run creates a new
-  one. While the latch is set, new test runs keep the caller's `TMPDIR`.
-  Leases hold the volume lock shared, create and reclaim take it exclusive,
-  and a mount check makes sure no temp file lands on a bare mount point
+  removed when the run ends. APFS on a RAM disk does not give back the memory
+  of deleted files, so churn grows its memory toward its full size. The last
+  run out removes lease directories that killed runs left behind and detaches
+  the RAM disk past the reclaim size, or at any size while the swap thrash
+  latch is set; the next test run creates a new one. While runs overlap, a
+  run that leaves a RAM disk past the reclaim size retires its generation:
+  new runs start the next generation on a new RAM disk, the last run out of a
+  retired generation detaches it at any size, a reclaim also detaches retired
+  generations that no run holds, and at most three are mounted at once. While
+  the latch is set, new test runs keep the caller's `TMPDIR`. Leases hold
+  their generation's lock shared, create and reclaim take it exclusive, and a
+  mount check makes sure no temp file lands on a bare mount point
   directory. A caller `TMPDIR` that is not the system default is kept,
   `SESSION_PRESSURE_TEST_TMPDIR=inherit` keeps it for one run, and
   `work_limits.test_tmpdir: "inherit"` turns the RAM disk off for the host.
   A RAM disk that cannot be used never blocks a run: the run keeps the
   caller's `TMPDIR` and says so on stderr. Started work events carry
   `tmpdir_placement` and `tmpdir_reason`, and product telemetry records
-  `session.pressure.test_tmpdir` for each placement and each reclaim check.
+  `session.pressure.test_tmpdir` for each placement, each reclaim check and
+  each rotation, with the generation number.
 - **Fsync stalls: the resident measures fsync latency, and resource
   admission holds new work during a stall.** A probe on its own goroutine
   rewrites 4 KiB of a private file in the data directory and calls fsync(2)

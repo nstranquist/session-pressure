@@ -32,25 +32,29 @@ const (
 	ramDiskMountOptions = "nobrowse,nodev,nosuid,owners,noatime"
 )
 
-// DefaultTestVolume keeps the lock file under the user cache directory and
+// DefaultTestVolume keeps the lock files under the user cache directory and
 // mounts the RAM disk in /private/tmp, so that a lease path is shorter than
-// the system TMPDIR and has no symbolic link in it.
+// the system TMPDIR and has no symbolic link in it. Generation N > 0 mounts at
+// the same path with "-N" after it.
 func DefaultTestVolume() *TestVolume {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return nil
 	}
 	return &TestVolume{
-		Dir:          filepath.Join(cache, "session-pressure", "test-volume"),
-		MountPoint:   fmt.Sprintf("/private/tmp/pressure-tests-%d", os.Getuid()),
-		LockTimeout:  30 * time.Second,
-		ReclaimBytes: testVolumeReclaimBytes,
-		StaleLease:   testVolumeStaleLease,
-		Now:          time.Now,
-		Create:       createRAMDisk,
-		Detach:       detachRAMDisk,
-		Mounted:      ramDiskMounted,
-		Resident:     ramDiskResident,
+		Dir:            filepath.Join(cache, "session-pressure", "test-volume"),
+		MountPoint:     fmt.Sprintf("/private/tmp/pressure-tests-%d", os.Getuid()),
+		LockTimeout:    30 * time.Second,
+		ReclaimBytes:   testVolumeReclaimBytes,
+		StaleLease:     testVolumeStaleLease,
+		Rotate:         true,
+		RotateCheck:    testVolumeRotateCheck,
+		MaxGenerations: testVolumeMaxGenerations,
+		Now:            time.Now,
+		Create:         createRAMDisk,
+		Detach:         detachRAMDisk,
+		Mounted:        ramDiskMounted,
+		Resident:       ramDiskResident,
 	}
 }
 
