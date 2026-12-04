@@ -38,12 +38,37 @@ func seedCache(t *testing.T, dir string, actions ...string) {
 
 func openTestIndex(t *testing.T, dir string) *sql.DB {
 	t.Helper()
-	db, err := openIndexDB(filepath.Join(dir, indexDBFile), time.Second, "FULL")
+	db, err := openIndexDB(filepath.Join(dir, indexDBFile), time.Second, "NORMAL")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
+}
+
+func TestOpenIndexUsesNormalSynchronousInWAL(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(dir, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	putOne(t, c, 1, "sync-mode", "payload")
+
+	var mode string
+	if err := c.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+	var syncMode int
+	if err := c.db.QueryRow("PRAGMA synchronous").Scan(&syncMode); err != nil {
+		t.Fatal(err)
+	}
+	if syncMode != 1 {
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", syncMode)
+	}
 }
 
 // indexRows returns key -> row for every entry, and checks that the trigger

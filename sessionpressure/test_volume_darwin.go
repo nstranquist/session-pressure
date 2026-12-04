@@ -26,9 +26,10 @@ const (
 	ramDiskMaxBytes = 8 << 30
 	// ramDiskVolumeWait bounds the wait for the new APFS volume to appear.
 	ramDiskVolumeWait = 5 * time.Second
-	// ramDiskMountOptions keep the volume out of Finder and keep file owners,
-	// so that the 0700 lease directories stay private.
-	ramDiskMountOptions = "nobrowse,nodev,nosuid,owners"
+	// ramDiskMountOptions keep the volume out of Finder, avoid read-side atime
+	// copy-on-write allocations in the RAM disk, and keep file owners so that
+	// the 0700 lease directories stay private.
+	ramDiskMountOptions = "nobrowse,nodev,nosuid,owners,noatime"
 )
 
 // DefaultTestVolume keeps the lock file under the user cache directory and

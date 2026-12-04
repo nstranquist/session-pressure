@@ -134,8 +134,10 @@ func entryKind(key string) (int, bool) {
 	return kindObject, len(decoded) == 32
 }
 
-// openIndexDB opens the index with one connection. synchronous FULL makes a
-// committed put durable before its object is published; hints use OFF.
+// openIndexDB opens the index with one connection. synchronous NORMAL in WAL
+// mode keeps this rebuildable cache index crash-safe and durable across process
+// crashes without issuing a per-put fsync under the authority lock; hints use
+// OFF.
 func openIndexDB(path string, busy time.Duration, synchronous string) (*sql.DB, error) {
 	query := url.Values{}
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busy.Milliseconds()))
@@ -161,7 +163,7 @@ func (c *Cache) openIndexLocked() error {
 			return err
 		}
 		f.Close()
-		db, err := openIndexDB(path, authorityLockTimeout, "FULL")
+		db, err := openIndexDB(path, authorityLockTimeout, "NORMAL")
 		if err != nil {
 			return err
 		}

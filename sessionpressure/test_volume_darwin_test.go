@@ -6,10 +6,21 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestRAMDiskMountOptionsIncludeNoAtimeAndSecurityFlags(t *testing.T) {
+	opts := strings.Split(ramDiskMountOptions, ",")
+	for _, want := range []string{"nobrowse", "nodev", "nosuid", "owners", "noatime"} {
+		if !slices.Contains(opts, want) {
+			t.Fatalf("ramDiskMountOptions %q missing %q", ramDiskMountOptions, want)
+		}
+	}
+}
 
 // TestRAMDiskVolumeLifecycle creates a real RAM disk. It runs only when
 // SESSION_PRESSURE_RAMDISK_TEST=1, because it attaches a system disk device.
