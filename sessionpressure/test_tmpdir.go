@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -122,28 +123,34 @@ const (
 	testVolumeAttempts   = 3
 	testTmpdirSetupLimit = 2 * time.Minute
 	// testVolumeReclaimBytes is the RAM disk memory above which the last
-	// lease out detaches it. The RAM disk does not give back the memory of
-	// deleted files. The next lease creates a new one.
-	testVolumeReclaimBytes = 1 << 30
-	// testVolumeStaleLease is how old a leftover lease directory must be
-	// before the last lease out removes it. A work run that was killed leaves
-	// its directory; its test processes can still run for a while.
+	// lease out detaches it. APFS copy-on-write on the RAM disk does not give
+	// back the memory of deleted files, so 512 MiB resets bloated disks twice
+	// as early while keeping steady-state small runs mounted.
+	testVolumeReclaimBytes = 512 << 20
+	// testVolumeStaleLease is how old an unmarked leftover lease directory
+	// must be before the last lease out removes it.
 	testVolumeStaleLease = 6 * time.Hour
+	// testVolumeDeadOwnerGrace is how old a leftover lease directory whose
+	// recorded owner PID is no longer alive must be before reclaim removes it,
+	// leaving room for orphaned child test processes to exit.
+	testVolumeDeadOwnerGrace = 15 * time.Minute
 )
 
 // TestVolume is the volume for test TMPDIRs (a RAM disk by default on macOS,
 // or an operator-mounted static volume when Static is true). Dir holds the
-// lock file. MountPoint is short so that lease paths stay short. Every lease
-// holds the lock shared for its whole run; create and reclaim take it
-// exclusive.
+// lock file and per-lease owner PID files. MountPoint is short so that lease
+// paths stay short. Every lease holds the lock shared for its whole run;
+// create and reclaim take it exclusive.
 type TestVolume struct {
-	Dir          string
-	MountPoint   string
-	LockTimeout  time.Duration
-	ReclaimBytes int64
-	StaleLease   time.Duration
-	Static       bool
-	Now          func() time.Time
+	Dir            string
+	MountPoint     string
+	LockTimeout    time.Duration
+	ReclaimBytes   int64
+	StaleLease     time.Duration
+	DeadOwnerGrace time.Duration
+	Static         bool
+	Now            func() time.Time
+	ProcessAlive   func(int) bool
 	// Create makes the volume and mounts it at the mount point. Detach
 	// removes it (never by force). Mounted reports whether the volume is
 	// mounted there, not just a directory. Resident returns the memory the
@@ -226,6 +233,45 @@ func mountedSeparateDevice(path string) bool {
 
 func (volume *TestVolume) mountPoint() string { return volume.MountPoint }
 func (volume *TestVolume) lockPath() string   { return filepath.Join(volume.Dir, "lock") }
+func (volume *TestVolume) ownersDir() string  { return filepath.Join(volume.Dir, "owners") }
+func (volume *TestVolume) ownerPath(name string) string {
+	return filepath.Join(volume.ownersDir(), name+".pid")
+}
+
+func (volume *TestVolume) deadOwnerGrace() time.Duration {
+	if volume.DeadOwnerGrace > 0 {
+		return volume.DeadOwnerGrace
+	}
+	return testVolumeDeadOwnerGrace
+}
+
+func (volume *TestVolume) isProcessAlive(pid int) bool {
+	if volume.ProcessAlive != nil {
+		return volume.ProcessAlive(pid)
+	}
+	return processAlive(pid)
+}
+
+func (volume *TestVolume) recordLeaseOwner(name string, pid int) {
+	if pid <= 0 || !leaseDirName.MatchString(name) {
+		return
+	}
+	if os.MkdirAll(volume.ownersDir(), 0o700) == nil {
+		_ = os.WriteFile(volume.ownerPath(name), []byte(strconv.Itoa(pid)), 0o600)
+	}
+}
+
+func (volume *TestVolume) leaseOwnerDead(name string) bool {
+	raw, err := os.ReadFile(volume.ownerPath(name))
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return !volume.isProcessAlive(pid)
+}
 
 // leaseName is the directory name of one lease on the volume root.
 func leaseName(operationID string) string {
@@ -298,10 +344,12 @@ func (volume *TestVolume) Acquire(ctx context.Context, operationID string) (*Tes
 	if !mounted {
 		return fail(TestTmpdirReasonNotMounted, errors.New("test volume is not mounted after create"))
 	}
-	dir := filepath.Join(volume.mountPoint(), leaseName(operationID))
+	name := leaseName(operationID)
+	dir := filepath.Join(volume.mountPoint(), name)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return fail(TestTmpdirReasonLeaseDirFailed, err)
 	}
+	volume.recordLeaseOwner(name, os.Getpid())
 	return &TestTmpdirLease{Dir: dir, volume: volume, lock: lock}, reason, nil
 }
 
@@ -368,6 +416,7 @@ func (reclaim TestVolumeReclaim) Reason() string {
 func (lease *TestTmpdirLease) Release(memoryPressure bool) (TestVolumeReclaim, error) {
 	defer lease.lock.Close()
 	removeErr := os.RemoveAll(lease.Dir)
+	_ = os.Remove(lease.volume.ownerPath(filepath.Base(lease.Dir)))
 	// Exclusive without waiting: it only succeeds when this was the last
 	// lease. Failing releases this lease's shared hold, which is fine here.
 	if unix.Flock(int(lease.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
@@ -389,22 +438,41 @@ func (volume *TestVolume) reclaim(memoryPressure bool) (TestVolumeReclaim, error
 	if err != nil {
 		errs = append(errs, err)
 	}
-	cutoff := volume.now().Add(-volume.StaleLease)
+	now := volume.now()
+	cutoff := now.Add(-volume.StaleLease)
+	deadCutoff := now.Add(-volume.deadOwnerGrace())
+	present := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		// The volume root also holds file system entries; only lease
 		// directories are swept.
 		if !entry.IsDir() || !leaseDirName.MatchString(entry.Name()) {
 			continue
 		}
+		name := entry.Name()
+		present[name] = true
 		info, infoErr := entry.Info()
-		if infoErr != nil || !info.ModTime().Before(cutoff) {
+		if infoErr != nil {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(volume.mountPoint(), entry.Name())); err != nil {
+		stale := info.ModTime().Before(cutoff)
+		deadOwner := info.ModTime().Before(deadCutoff) && volume.leaseOwnerDead(name)
+		if !stale && !deadOwner {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(volume.mountPoint(), name)); err != nil {
 			errs = append(errs, err)
 			continue
 		}
+		_ = os.Remove(volume.ownerPath(name))
+		delete(present, name)
 		reclaim.SweptDirs++
+	}
+	if owners, oErr := os.ReadDir(volume.ownersDir()); oErr == nil {
+		for _, entry := range owners {
+			if name, ok := strings.CutSuffix(entry.Name(), ".pid"); ok && !present[name] {
+				_ = os.Remove(filepath.Join(volume.ownersDir(), entry.Name()))
+			}
+		}
 	}
 	if volume.Static {
 		return reclaim, errors.Join(errs...)
@@ -567,14 +635,35 @@ func isolatedTestEnvironment(environment []string, leaseDir string) []string {
 	return withEnvironValue(withoutEnvironValue(environment, "GOTMPDIR"), "TMPDIR", leaseDir)
 }
 
-// testVolumeMemoryPressure reports whether the latest fresh sample has the
-// swap thrash latch set.
+// testVolumeMemoryPressure reports whether the latest fresh sample shows
+// swap thrash, active swap-out at or above the warning rate, or free memory at
+// or below the host's warning rung so the RAM disk drains instead of adding
+// swap pressure.
 func (coordinator *WorkCoordinator) testVolumeMemoryPressure() bool {
 	snapshot, ok := NewTelemetryStore(coordinator.Dir).ReadLatest()
 	if !ok || snapshot.Timestamp.IsZero() {
 		return false
 	}
-	return coordinator.now().Sub(snapshot.Timestamp) <= headroomSampleTTL && snapshot.SwapThrashLatched
+	if coordinator.now().Sub(snapshot.Timestamp) > headroomSampleTTL {
+		return false
+	}
+	return snapshotMemoryPressed(snapshot)
+}
+
+func snapshotMemoryPressed(snapshot Snapshot) bool {
+	if snapshot.SwapThrashLatched {
+		return true
+	}
+	policy := DefaultPolicy(snapshot.PhysicalMemoryMB)
+	if snapshot.SwapIOAvailable && policy.Thresholds.SwapOutWarningMBPerSecond > 0 &&
+		snapshot.SwapOutMBPerSecond >= policy.Thresholds.SwapOutWarningMBPerSecond {
+		return true
+	}
+	if snapshot.PhysicalMemoryMB > 0 && policy.Thresholds.FreeWarningPercent > 0 &&
+		float64(snapshot.FreePercent) <= policy.Thresholds.FreeWarningPercent {
+		return true
+	}
+	return false
 }
 
 // release ends the lease and reports the reclaim when the last lease out ran

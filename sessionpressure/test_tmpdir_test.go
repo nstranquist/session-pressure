@@ -813,3 +813,93 @@ func TestRunWorkCommandPutsGoTestTempDirsOnTheVolume(t *testing.T) {
 		t.Fatalf("child t.TempDir %q is not on the volume %q (stdout %q)", dir, fake.mountPoint(), stdout.String())
 	}
 }
+
+func TestSnapshotMemoryPressedCoversSwapRateAndFreePercent(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name string
+		snap Snapshot
+		want bool
+	}{
+		{"empty zero snapshot", Snapshot{Timestamp: now}, false},
+		{"healthy 48g host", Snapshot{Timestamp: now, PhysicalMemoryMB: 49152, FreePercent: 90, SwapIOAvailable: true, SwapOutMBPerSecond: 1.5}, false},
+		{"latched swap thrash", Snapshot{Timestamp: now, SwapThrashLatched: true}, true},
+		{"swap out warning rate", Snapshot{Timestamp: now, PhysicalMemoryMB: 49152, FreePercent: 80, SwapIOAvailable: true, SwapOutMBPerSecond: 8.0}, true},
+		{"swap out unavailable ignored", Snapshot{Timestamp: now, PhysicalMemoryMB: 49152, FreePercent: 80, SwapIOAvailable: false, SwapOutMBPerSecond: 20.0}, false},
+		{"free percent warning rung", Snapshot{Timestamp: now, PhysicalMemoryMB: 49152, FreePercent: 25}, true},
+		{"free percent just above warning", Snapshot{Timestamp: now, PhysicalMemoryMB: 49152, FreePercent: 26}, false},
+		{"free percent zero with physical memory", Snapshot{Timestamp: now, PhysicalMemoryMB: 16384, FreePercent: 0}, true},
+	}
+	for _, tc := range cases {
+		if got := snapshotMemoryPressed(tc.snap); got != tc.want {
+			t.Errorf("%s: snapshotMemoryPressed = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestTestVolumeReclaimSweepsDeadOwnerBeforeStaleCutoff(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	now := time.Now()
+	fake.Now = func() time.Time { return now }
+	fake.StaleLease = 6 * time.Hour
+	fake.DeadOwnerGrace = 15 * time.Minute
+	alive := map[int]bool{101: true}
+	fake.ProcessAlive = func(pid int) bool { return alive[pid] }
+
+	lease, _, err := fake.Acquire(context.Background(), "aaaa1111bbbb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Owner PID metadata stays outside the lease TMPDIR.
+	if entries, err := os.ReadDir(lease.Dir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty lease TMPDIR, got %v err=%v", entries, err)
+	}
+
+	makeLeftover := func(name string, age time.Duration, pid int) string {
+		t.Helper()
+		dir := filepath.Join(fake.mountPoint(), name)
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(dir, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		if pid > 0 {
+			fake.recordLeaseOwner(name, pid)
+		}
+		return dir
+	}
+
+	deadPastGrace := makeLeftover("dead00000001", 20*time.Minute, 202)
+	deadInGrace := makeLeftover("dead00000002", 5*time.Minute, 203)
+	liveOwner := makeLeftover("110000000003", 20*time.Minute, 101)
+	unmarked := makeLeftover("abcd00000004", 20*time.Minute, 0)
+	// Also leave a dangling PID marker whose directory is already gone.
+	fake.recordLeaseOwner("000000000099", 999)
+
+	reclaim, err := lease.Release(false)
+	if err != nil || reclaim.SweptDirs != 1 || reclaim.Reason() != TestVolumeReclaimStaleDirs {
+		t.Fatalf("reclaim = %+v err=%v, want SweptDirs=1 stale_dirs", reclaim, err)
+	}
+	if _, err := os.Stat(deadPastGrace); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dead owner past grace was not swept: %v", err)
+	}
+	for label, dir := range map[string]string{"deadInGrace": deadInGrace, "liveOwner": liveOwner, "unmarked": unmarked} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("%s was swept too early: %v", label, err)
+		}
+	}
+	if _, err := os.Stat(fake.ownerPath("000000000099")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling owner pid marker was not removed: %v", err)
+	}
+	if _, err := os.Stat(fake.ownerPath("dead00000001")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("swept owner pid marker was not removed: %v", err)
+	}
+}
+
+func TestDefaultTestVolumeReclaimCapIs512MiB(t *testing.T) {
+	if testVolumeReclaimBytes != 512<<20 {
+		t.Fatalf("testVolumeReclaimBytes = %d, want %d", testVolumeReclaimBytes, 512<<20)
+	}
+}
