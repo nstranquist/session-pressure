@@ -32,7 +32,11 @@ git merge-file --diff-algorithm=histogram current base other`
 	cmd := exec.Command("/bin/bash", "-c", command)
 	cmd.Dir = dir
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "PATH=") && !strings.HasPrefix(entry, "GOCACHE=") {
+		if !strings.HasPrefix(entry, "PATH=") &&
+			!strings.HasPrefix(entry, "GOCACHE=") &&
+			!strings.HasPrefix(entry, "GOMODCACHE=") &&
+			!strings.HasPrefix(entry, "GOPATH=") &&
+			!strings.HasPrefix(entry, "NCD_RUNNER_GO_ENV=") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
