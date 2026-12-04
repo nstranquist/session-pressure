@@ -7,27 +7,42 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/filelock"
 	"github.com/nstranquist/session-pressure/internal/jsonl"
 	"golang.org/x/sys/unix"
+	_ "modernc.org/sqlite"
 )
 
 const CLIInvocationSourceID = "cli-invocations"
 const ProductSourceID = "session-pressure"
+const ProductEventSpoolFilename = "events.sqlite"
+
+var (
+	productSpoolMu     sync.Mutex
+	productSpoolCached struct {
+		path string
+		dev  uint64
+		ino  uint64
+		db   *sql.DB
+	}
+)
 
 type Event struct {
 	SchemaVersion int               `json:"schema_version"`
@@ -287,7 +302,6 @@ func appendProductEvent(e Event) error {
 		return fmt.Errorf("telemetry directory must be private")
 	}
 	shard := fmt.Sprintf("-s%02d", (uint64(os.Getpid())+writerSequence.Add(1)-1)%64)
-	path := strings.TrimSuffix(DefaultSourceTelemetryPathAt(ProductSourceID, now), ".jsonl") + shard + ".jsonl"
 	health := filepath.Join(dir, ".writer-health"+shard+".json")
 	logPath := filepath.Join(dir, ".writer-health"+shard+".log")
 	begin := time.Now()
@@ -306,27 +320,7 @@ func appendProductEvent(e Event) error {
 		return err
 	}
 	raw, _ := json.Marshal(e)
-	raw = append(raw, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
-	if err == nil {
-		fi, statErr := f.Stat()
-		if statErr != nil {
-			err = statErr
-		} else if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 {
-			err = fmt.Errorf("telemetry stream must be a private regular file")
-		}
-		if err == nil {
-			_, err = f.Write(raw)
-		}
-		// Match nicos-tools cli-invocations AppendLineWithin (durable=false):
-		// O_APPEND into the kernel page cache survives process crashes and stays
-		// consistent with append-only journal crash-gap accounting without
-		// stalling every CLI invocation on an APFS NVMe flush barrier.
-		closeErr := f.Close()
-		if err == nil {
-			err = closeErr
-		}
-	}
+	err = appendProductEventSpool(filepath.Join(dir, ProductEventSpoolFilename), string(raw))
 	latUS := time.Since(begin).Microseconds()
 	if latUS < 0 {
 		latUS = 0
@@ -366,6 +360,138 @@ func appendProductEvent(e Event) error {
 		return compactShard(dir, health, logPath, now)
 	}
 	return nil
+}
+
+func resetProductSpoolCacheLocked() {
+	if productSpoolCached.db != nil {
+		_ = productSpoolCached.db.Close()
+		productSpoolCached.db = nil
+	}
+	productSpoolCached.path = ""
+	productSpoolCached.dev = 0
+	productSpoolCached.ino = 0
+}
+
+func openProductEventSpoolLocked(dbPath string) (*sql.DB, error) {
+	var stat unix.Stat_t
+	if st, err := os.Lstat(dbPath); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+			resetProductSpoolCacheLocked()
+			return nil, fmt.Errorf("telemetry stream must be a private regular file")
+		}
+		if err := unix.Lstat(dbPath, &stat); err != nil {
+			resetProductSpoolCacheLocked()
+			return nil, err
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		resetProductSpoolCacheLocked()
+		f, createErr := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
+		if createErr != nil {
+			return nil, createErr
+		}
+		fstatErr := unix.Fstat(int(f.Fd()), &stat)
+		_ = f.Close()
+		if fstatErr != nil {
+			return nil, fstatErr
+		}
+	} else {
+		resetProductSpoolCacheLocked()
+		return nil, err
+	}
+
+	dev, ino := uint64(stat.Dev), uint64(stat.Ino)
+	if productSpoolCached.db != nil && productSpoolCached.path == dbPath && productSpoolCached.dev == dev && productSpoolCached.ino == ino {
+		return productSpoolCached.db, nil
+	}
+	resetProductSpoolCacheLocked()
+
+	query := url.Values{}
+	query.Add("_pragma", "busy_timeout(5000)")
+	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "synchronous(NORMAL)")
+	dsn := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS telemetry_spool_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			raw_json TEXT NOT NULL
+		);
+	`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_ = os.Chmod(dbPath, 0o600)
+	productSpoolCached.path = dbPath
+	productSpoolCached.dev = dev
+	productSpoolCached.ino = ino
+	productSpoolCached.db = db
+	return db, nil
+}
+
+func appendProductEventSpool(dbPath, rawJSON string) error {
+	productSpoolMu.Lock()
+	defer productSpoolMu.Unlock()
+
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		var db *sql.DB
+		db, err = openProductEventSpoolLocked(dbPath)
+		if err == nil {
+			_, err = db.Exec(`INSERT INTO telemetry_spool_events (raw_json) VALUES (?)`, rawJSON)
+		}
+		if err == nil {
+			return nil
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "SQLITE_BUSY") && !strings.Contains(msg, "database is locked") {
+			resetProductSpoolCacheLocked()
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+	}
+	return err
+}
+
+// ReadProductEventsRaw reads all raw JSON events from `<dir>/events.sqlite`
+// (or a direct `.sqlite` spool path) in insertion order.
+func ReadProductEventsRaw(pathOrDir string) ([][]byte, error) {
+	dbPath := pathOrDir
+	if !strings.HasSuffix(strings.ToLower(dbPath), ".sqlite") {
+		dbPath = filepath.Join(pathOrDir, ProductEventSpoolFilename)
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	query.Set("mode", "ro")
+	query.Add("_pragma", "busy_timeout(5000)")
+	dsn := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT raw_json FROM telemetry_spool_events ORDER BY id ASC`)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, []byte(raw))
+	}
+	return out, rows.Err()
 }
 
 func tryFlock(f *os.File, how int) error {

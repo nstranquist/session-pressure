@@ -1247,13 +1247,20 @@ func pressureTelemetryPathInWindowAtLocation(path string, since, now time.Time, 
 
 func scanCLIOperationTelemetry(cachePath string, since, now time.Time) (pressureAuditJSONL, map[string]int, map[string]int, cliAuditCacheStats) {
 	dir := filepath.Dir(telemetry.DefaultSourceTelemetryPathAt(telemetry.CLIInvocationSourceID, now))
+	productDir := filepath.Dir(telemetry.DefaultSourceTelemetryPathAt(telemetry.ProductSourceID, now))
 	paths, _ := filepath.Glob(filepath.Join(dir, "events-*.jsonl"))
-	productPaths, _ := filepath.Glob(filepath.Join(filepath.Dir(telemetry.DefaultSourceTelemetryPathAt(telemetry.ProductSourceID, now)), "events-*.jsonl"))
+	productPaths, _ := filepath.Glob(filepath.Join(productDir, "events-*.jsonl"))
 	paths = append(paths, productPaths...)
-	windowPaths := make([]string, 0, len(paths))
+	windowPaths := make([]string, 0, len(paths)+2)
 	for _, path := range paths {
 		if cliTelemetryPathInWindow(path, since, now) {
 			windowPaths = append(windowPaths, path)
+		}
+	}
+	for _, spoolDir := range []string{dir, productDir} {
+		spoolPath := filepath.Join(spoolDir, telemetry.ProductEventSpoolFilename)
+		if _, err := os.Stat(spoolPath); err == nil {
+			windowPaths = append(windowPaths, spoolPath)
 		}
 	}
 	return scanCLIAuditPaths(cachePath, windowPaths, since, now)
@@ -1419,6 +1426,8 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 				firstEventUnixNano = cached.FirstEventUnixNano
 				lastEventUnixNano = cached.LastEventUnixNano
 				scanCLIAuditJSONLFromOffset(path, cached.SizeBytes, &local.jsonl, &fullJSONL, recordEvent)
+			} else if strings.HasSuffix(strings.ToLower(path), ".sqlite") {
+				scanCLIAuditSQLiteSpool(path, &local.jsonl, &fullJSONL, recordEvent)
 			} else {
 				scanCLIAuditJSONLFile(path, &local.jsonl, &fullJSONL, recordEvent)
 			}
@@ -1472,6 +1481,34 @@ func scanCLIAuditPaths(cachePath string, paths []string, since, now time.Time) (
 		stats.WriteError = true
 	}
 	return result, counts, effective, stats
+}
+
+func scanCLIAuditSQLiteSpool(path string, windowJSONL, fullJSONL *pressureAuditJSONL, recordEvent func([]byte, int64, int64) (bool, bool, bool)) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		windowJSONL.ParseErrors++
+		fullJSONL.ParseErrors++
+		return
+	}
+	windowJSONL.Files++
+	fullJSONL.Files++
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		windowJSONL.InsecureFiles++
+		fullJSONL.InsecureFiles++
+		return
+	}
+	rows, err := telemetry.ReadProductEventsRaw(path)
+	if err != nil {
+		windowJSONL.ParseErrors++
+		fullJSONL.ParseErrors++
+		return
+	}
+	for _, raw := range rows {
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		recordEvent(raw, 0, int64(len(raw)))
+	}
 }
 
 func readCLIAuditCache(path string) (cliAuditCache, error) {

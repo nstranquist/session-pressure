@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,14 +26,15 @@ func TestWriterHealthAndPrivacy(t *testing.T) {
 	if !h.Known || h.Attempted != 1 || h.Written != 1 || h.Failed != 0 || h.Gaps != 0 || h.LatencySamples != 1 {
 		t.Fatalf("health %+v", h)
 	}
-	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), "events-*.jsonl"))
-	if len(paths) != 1 {
-		t.Fatal(paths)
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now()))
+	if paths, _ := filepath.Glob(filepath.Join(dir, "events-*.jsonl")); len(paths) != 0 {
+		t.Fatalf("expected zero jsonl writes, got %v", paths)
 	}
-	raw, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
+	rows, err := ReadProductEventsRaw(dir)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%d err=%v", len(rows), err)
 	}
+	raw := rows[0]
 	var e Event
 	if err = json.Unmarshal(raw, &e); err != nil {
 		t.Fatal(err)
@@ -78,14 +78,15 @@ func TestCommandResultClassification(t *testing.T) {
 			if err := RecordCommandResult("audit", time.Now(), tc.exit, tc.gate); err != nil {
 				t.Fatal(err)
 			}
-			paths, err := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), "events-*.jsonl"))
-			if err != nil || len(paths) != 1 {
-				t.Fatalf("paths=%v err=%v", paths, err)
+			dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now()))
+			if paths, _ := filepath.Glob(filepath.Join(dir, "events-*.jsonl")); len(paths) != 0 {
+				t.Fatalf("expected zero jsonl writes, got %v", paths)
 			}
-			raw, err := os.ReadFile(paths[0])
-			if err != nil {
-				t.Fatal(err)
+			rows, err := ReadProductEventsRaw(dir)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("rows=%d err=%v", len(rows), err)
 			}
+			raw := rows[0]
 			var e Event
 			if err := json.Unmarshal(raw, &e); err != nil {
 				t.Fatal(err)
@@ -146,8 +147,7 @@ func TestWriterRefusesSymlinkAndCountsFailure(t *testing.T) {
 	t.Setenv("NDEV_TELEMETRY", "1")
 	target := filepath.Join(root, "private")
 	os.WriteFile(target, []byte("preserve"), 0600)
-	path := DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())
-	path = path[:len(path)-6] + fmt.Sprintf("-s%02d.jsonl", (uint64(os.Getpid())+writerSequence.Load())%64)
+	path := filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), ProductEventSpoolFilename)
 	os.MkdirAll(filepath.Dir(path), 0700)
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
@@ -430,20 +430,18 @@ func TestResidentEventsShareTheWriterAndStayPrivate(t *testing.T) {
 	if !h.Known || h.Attempted != 2 || h.Written != 2 || h.Failed != 0 {
 		t.Fatalf("health %+v", h)
 	}
-	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), "events-*.jsonl"))
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now()))
+	rows, err := ReadProductEventsRaw(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	events := map[string]Event{}
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
+	for _, raw := range rows {
+		var e Event
+		if err := json.Unmarshal(raw, &e); err != nil {
 			t.Fatal(err)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			var e Event
-			if err := json.Unmarshal([]byte(line), &e); err != nil {
-				t.Fatal(err)
-			}
-			events[e.Event] = e
-		}
+		events[e.Event] = e
 	}
 	stall, latency := events[FsyncStallEvent], events[FsyncLatencyEvent]
 	if len(events) != 2 || stall.TS != "2026-12-01T03:00:00Z" || stall.Source != ProductSourceID || stall.Attrs["state"] != "entered" || stall.Attrs["fsync_p99_ms"] != 2400.5 {
@@ -476,20 +474,18 @@ func TestWorkRunEventsRecordFromTheProductSurface(t *testing.T) {
 	if err := RecordWorkRunEvent(TestTmpdirEvent, at, map[string]any{"reason": "/private/tmp/pressure-tests-501/0123456789ab"}); err == nil {
 		t.Fatal("a path in a work run event passed privacy validation")
 	}
-	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now())), "events-*.jsonl"))
+	dir := filepath.Dir(DefaultSourceTelemetryPathAt(ProductSourceID, time.Now()))
+	rows, err := ReadProductEventsRaw(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var events []Event
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
+	for _, raw := range rows {
+		var e Event
+		if err := json.Unmarshal(raw, &e); err != nil {
 			t.Fatal(err)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			var e Event
-			if err := json.Unmarshal([]byte(line), &e); err != nil {
-				t.Fatal(err)
-			}
-			events = append(events, e)
-		}
+		events = append(events, e)
 	}
 	if len(events) != 1 || events[0].Event != TestTmpdirEvent || events[0].Surface != "session-pressure" || events[0].Attrs["placement"] != "isolated" || events[0].TS != "2026-12-02T05:00:00Z" {
 		t.Fatalf("events = %+v", events)
