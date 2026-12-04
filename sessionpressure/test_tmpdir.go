@@ -135,6 +135,11 @@ type TestTmpdirReport struct {
 	Detached          bool
 	Generation        int64
 	RetiredDetached   int
+	// UsedMB is the space in use on the generation's volume: when an
+	// isolated lease starts (before it writes), and, for a reclaim or a
+	// rotation, when the releasing lease ended, with its own files still
+	// there. 0 when unknown.
+	UsedMB int64
 }
 
 const (
@@ -200,11 +205,35 @@ type TestVolume struct {
 	// Create makes the volume and mounts it at the mount point. Detach
 	// removes it (never by force). Mounted reports whether the volume is
 	// mounted there, not just a directory. Resident returns the memory the
-	// volume holds.
+	// volume holds. Used returns the bytes in use on the mounted volume; nil
+	// leaves used space unknown.
 	Create   func(ctx context.Context, mountPoint string) error
 	Detach   func(ctx context.Context, mountPoint string) error
 	Mounted  func(mountPoint string) bool
 	Resident func(mountPoint string) (int64, error)
+	Used     func(mountPoint string) (int64, error)
+}
+
+// volumeUsedBytes is the space in use on the file system mounted at
+// mountPoint, from statfs.
+func volumeUsedBytes(mountPoint string) (int64, error) {
+	var stat unix.Statfs_t
+	if err := unix.Statfs(mountPoint, &stat); err != nil {
+		return 0, err
+	}
+	return int64(stat.Blocks-stat.Bfree) * int64(stat.Bsize), nil
+}
+
+// usedMB is the space in use on generation gen in MiB, or 0 when unknown.
+func (volume *TestVolume) usedMB(gen int64) int64 {
+	if volume.Used == nil {
+		return 0
+	}
+	used, err := volume.Used(volume.mountPointFor(gen))
+	if err != nil || used < 0 {
+		return 0
+	}
+	return used >> 20
 }
 
 // suppressVolumeDaemons creates Spotlight (.metadata_never_index) and FSEvents
@@ -236,6 +265,7 @@ func NewStaticTestVolume(lockDir, mountPoint string) *TestVolume {
 		Detach:   func(context.Context, string) error { return nil },
 		Mounted:  mountedSeparateDevice,
 		Resident: func(string) (int64, error) { return 0, nil },
+		Used:     volumeUsedBytes,
 	}
 }
 
@@ -471,8 +501,10 @@ var leaseDirName = regexp.MustCompile(`^[0-9a-f]{12}$`)
 type TestTmpdirLease struct {
 	Dir        string
 	Generation int64
-	volume     *TestVolume
-	lock       *os.File
+	// UsedMB is the space in use on the generation when the lease started.
+	UsedMB int64
+	volume *TestVolume
+	lock   *os.File
 }
 
 // testVolumeError carries the closed reason for an unavailable volume.
@@ -560,11 +592,12 @@ func (volume *TestVolume) acquireGeneration(ctx context.Context, gen int64, oper
 	}
 	name := leaseName(operationID)
 	dir := filepath.Join(mountPoint, name)
+	used := volume.usedMB(gen)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return fail(TestTmpdirReasonLeaseDirFailed, err)
 	}
 	volume.recordLeaseOwner(gen, name, os.Getpid())
-	return &TestTmpdirLease{Dir: dir, Generation: gen, volume: volume, lock: lock}, reason, false, nil
+	return &TestTmpdirLease{Dir: dir, Generation: gen, UsedMB: used, volume: volume, lock: lock}, reason, false, nil
 }
 
 // leaveRetired drops this process's hold on a retired generation. When no
@@ -621,7 +654,10 @@ type TestVolumeReclaim struct {
 	// RetiredDetached counts other retired generations that this reclaim
 	// found without leases and detached.
 	RetiredDetached int
-	Rotation        TestVolumeRotation
+	// UsedMB is the space in use on the generation when the releasing
+	// lease ended, before its directory was removed.
+	UsedMB   int64
+	Rotation TestVolumeRotation
 }
 
 // TestVolumeRotation is a memory check of the current generation by a lease
@@ -631,6 +667,7 @@ type TestVolumeRotation struct {
 	Reason     string
 	Generation int64
 	ResidentMB int64
+	UsedMB     int64
 }
 
 // Reason is the closed reclaim reason, or "" when no reclaim ran.
@@ -660,14 +697,20 @@ func (reclaim TestVolumeReclaim) Reason() string {
 func (lease *TestTmpdirLease) Release(memoryPressure bool) (TestVolumeReclaim, error) {
 	defer lease.lock.Close()
 	volume, gen := lease.volume, lease.Generation
+	// The lease's own files are still there: this is the most the
+	// generation held for this lease.
+	used := volume.usedMB(gen)
 	removeErr := os.RemoveAll(lease.Dir)
 	_ = os.Remove(volume.ownerPathFor(gen, filepath.Base(lease.Dir)))
 	// Exclusive without waiting: it only succeeds when this was the last
 	// lease. Failing releases this lease's shared hold, which is fine here.
 	if unix.Flock(int(lease.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
-		return TestVolumeReclaim{Generation: gen, Rotation: volume.rotate(gen)}, removeErr
+		rotation := volume.rotate(gen)
+		rotation.UsedMB = used
+		return TestVolumeReclaim{Generation: gen, UsedMB: used, Rotation: rotation}, removeErr
 	}
 	reclaim, err := volume.reclaim(gen, memoryPressure)
+	reclaim.UsedMB = used
 	return reclaim, errors.Join(removeErr, err)
 }
 
@@ -952,6 +995,7 @@ func prepareTestTmpdir(coordinator *WorkCoordinator, class WorkClass, operationI
 			setup.lease = lease
 			setup.environment = isolatedTestEnvironment(environment, lease.Dir)
 			report.Generation = lease.Generation
+			report.UsedMB = lease.UsedMB
 		}
 	}
 	report.Placement, report.Reason = setup.placement, setup.reason
@@ -1016,13 +1060,13 @@ func (setup testTmpdirSetup) release(coordinator *WorkCoordinator, stderr io.Wri
 		coordinator.notifyTestTmpdir(TestTmpdirReport{
 			Action: TestTmpdirActionReclaim, Reason: reason, ResidentMB: reclaim.ResidentMB,
 			SweptDirs: reclaim.SweptDirs, Detached: reclaim.Detached, Generation: reclaim.Generation,
-			RetiredDetached: reclaim.RetiredDetached,
+			RetiredDetached: reclaim.RetiredDetached, UsedMB: reclaim.UsedMB,
 		})
 	}
 	if rotation := reclaim.Rotation; rotation.Reason != "" {
 		coordinator.notifyTestTmpdir(TestTmpdirReport{
 			Action: TestTmpdirActionRotate, Reason: rotation.Reason, ResidentMB: rotation.ResidentMB,
-			Generation: rotation.Generation,
+			Generation: rotation.Generation, UsedMB: rotation.UsedMB,
 		})
 	}
 }

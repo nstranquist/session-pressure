@@ -309,15 +309,18 @@ func testTmpdirAttrs(report sessionpressure.TestTmpdirReport) map[string]any {
 		attrs["setup_ms"] = report.SetupMilliseconds
 		if report.Placement == sessionpressure.TestTmpdirIsolated {
 			attrs["generation"] = report.Generation
+			attrs["used_mb"] = report.UsedMB
 		}
 	case sessionpressure.TestTmpdirActionReclaim:
 		attrs["resident_mb"] = report.ResidentMB
+		attrs["used_mb"] = report.UsedMB
 		attrs["swept_dirs"] = report.SweptDirs
 		attrs["detached"] = report.Detached
 		attrs["generation"] = report.Generation
 		attrs["retired_detached"] = report.RetiredDetached
 	case sessionpressure.TestTmpdirActionRotate:
 		attrs["resident_mb"] = report.ResidentMB
+		attrs["used_mb"] = report.UsedMB
 		attrs["generation"] = report.Generation
 	}
 	return attrs

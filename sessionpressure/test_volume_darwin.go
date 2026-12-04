@@ -57,6 +57,7 @@ func DefaultTestVolume() *TestVolume {
 		Detach:         detachRAMDisk,
 		Mounted:        ramDiskMounted,
 		Resident:       ramDiskResident,
+		Used:           volumeUsedBytes,
 	}
 }
 

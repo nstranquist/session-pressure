@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1187,6 +1188,72 @@ func TestTestVolumeReclaimDetachesRetiredGenerationsWithoutLeases(t *testing.T) 
 
 // The run reports each rotation, and each lease and reclaim carries its
 // generation.
+// TestPrepareTestTmpdirReportsUsedSpace checks where used space is taken: a
+// lease reports the space other leases use when it starts, and a release
+// reports the space in use with its own files still there.
+func TestPrepareTestTmpdirReportsUsedSpace(t *testing.T) {
+	fake := newRotatingFakeTestVolume(t)
+	fake.Used = func(mountPoint string) (int64, error) {
+		var total int64
+		err := filepath.WalkDir(mountPoint, func(_ string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			info, err := entry.Info()
+			if err == nil {
+				total += info.Size()
+			}
+			return err
+		})
+		return total, err
+	}
+	var reports []TestTmpdirReport
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, func(report TestTmpdirReport) {
+		reports = append(reports, report)
+	})
+	base := []string{"TMPDIR=/private/tmp"}
+	var stderr bytes.Buffer
+	write := func(setup testTmpdirSetup, mb int) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(setup.lease.Dir, "data"), make([]byte, mb<<20), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := prepareTestTmpdir(coordinator, WorkClassTest, "aaaaaaaaaaa1", base, &stderr)
+	write(first, 3)
+	second := prepareTestTmpdir(coordinator, WorkClassTest, "aaaaaaaaaaa2", base, &stderr)
+	write(second, 2)
+	fake.resident = 200 << 20
+	second.release(coordinator, &stderr)
+	first.release(coordinator, &stderr)
+	got := make([]string, 0, len(reports))
+	for _, report := range reports {
+		got = append(got, fmt.Sprintf("%s/%s/g%d/used%dMB", report.Action, report.Reason, report.Generation, report.UsedMB))
+	}
+	want := []string{
+		"lease/created/g0/used0MB", "lease/mounted/g0/used3MB",
+		"rotate/over_cap/g0/used5MB",
+		"reclaim/retired/g0/used3MB",
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") || stderr.Len() != 0 {
+		t.Fatalf("reports %v, want %v (stderr %q)", got, want, stderr.String())
+	}
+}
+
+func TestVolumeUsedBytesReadsTheMountedFileSystem(t *testing.T) {
+	if used, err := volumeUsedBytes(t.TempDir()); err != nil || used <= 0 {
+		t.Fatalf("used=%d err=%v", used, err)
+	}
+	if _, err := volumeUsedBytes(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("a missing mount point reported used space")
+	}
+	// A volume without a Used hook reports 0, unknown.
+	fake := newFakeTestVolume(t)
+	if got := fake.usedMB(0); got != 0 {
+		t.Fatalf("usedMB without a hook = %d", got)
+	}
+}
+
 func TestPrepareTestTmpdirReportsRotation(t *testing.T) {
 	fake := newRotatingFakeTestVolume(t)
 	var reports []TestTmpdirReport
