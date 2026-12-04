@@ -1077,7 +1077,7 @@ func commandOutcome(exit int, gateNotSatisfied bool) (string, string) {
 		return "timeout", "deadline_exceeded"
 	case exit == 126 || exit == 127:
 		return "dependency_unavailable", "dependency_launch"
-	case exit == 130:
+	case exit == 129 || exit == 130 || exit == 143:
 		return "cancelled", "interrupted"
 	default:
 		return "command_failure", "nonzero_exit"

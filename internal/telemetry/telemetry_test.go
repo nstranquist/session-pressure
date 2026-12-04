@@ -70,7 +70,9 @@ func TestCommandResultClassification(t *testing.T) {
 		{124, false, "timeout", "deadline_exceeded"},
 		{126, false, "dependency_unavailable", "dependency_launch"},
 		{127, false, "dependency_unavailable", "dependency_launch"},
+		{129, false, "cancelled", "interrupted"},
 		{130, false, "cancelled", "interrupted"},
+		{143, false, "cancelled", "interrupted"},
 	} {
 		t.Run(fmt.Sprintf("exit_%d_gate_%t", tc.exit, tc.gate), func(t *testing.T) {
 			t.Setenv("SESSION_PRESSURE_TELEMETRY_DIR", t.TempDir())

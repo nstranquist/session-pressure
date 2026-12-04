@@ -67,3 +67,10 @@ func TestStatusOutputFailureRemainsCommandFailure(t *testing.T) {
 		}()
 	}
 }
+
+func TestMainWithOutcomeReportsHealthyHelpWithoutGateFlag(t *testing.T) {
+	code, gate := MainWithOutcome(false, []string{"--help"})
+	if code != 0 || gate {
+		t.Fatalf("MainWithOutcome(--help) = (%d, %t), want (0, false)", code, gate)
+	}
+}

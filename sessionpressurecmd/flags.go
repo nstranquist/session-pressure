@@ -21,6 +21,14 @@ type Flags struct {
 
 // Main runs the SessionPressure dispatcher. jsonOutput is the ndev --json flag.
 func Main(jsonOutput bool, args []string) int {
+	code, _ := MainWithOutcome(jsonOutput, args)
+	return code
+}
+
+// MainWithOutcome runs the SessionPressure dispatcher and reports whether a
+// non-zero exit represents a completed gate/status finding rather than a
+// runtime command failure.
+func MainWithOutcome(jsonOutput bool, args []string) (int, bool) {
 	started := time.Now()
 	args = StripSessionPressurePrefix(args)
 	sessionpressure.RecordFrontDoorFromEnv(os.Getenv)
@@ -29,7 +37,7 @@ func Main(jsonOutput bool, args []string) int {
 	if err := telemetry.RecordCommandResult(sessionpressure.CommandLeaf(args), started, code, flags.gateNotSatisfied); err != nil {
 		fmt.Fprintln(os.Stderr, "session-pressure: command telemetry could not be recorded; inspect telemetry audit")
 	}
-	return code
+	return code, flags.gateNotSatisfied
 }
 
 // HelpText is the product CLI help. The ndev wrapper prints the same text.
