@@ -162,8 +162,11 @@ const (
 	// check reads the disk image table and one process size (about 20 ms).
 	testVolumeRotateCheck = 10 * time.Second
 	// testVolumeMaxGenerations caps the RAM disks mounted at once: the
-	// current generation and retired ones that still hold leases.
-	testVolumeMaxGenerations = 3
+	// current generation and one retired generation that still holds leases.
+	// Each RAM disk can grow to its full size, so more generations would
+	// raise the most memory the test volume can take. A live lease can hold
+	// hundreds of MB of build files, so the RAM disk stays full size.
+	testVolumeMaxGenerations = 2
 	// testVolumeGenerationLockWait bounds the wait for the generation lock,
 	// which holders keep only to read and write one small file.
 	testVolumeGenerationLockWait = 5 * time.Second

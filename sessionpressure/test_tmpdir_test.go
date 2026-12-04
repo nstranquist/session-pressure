@@ -1029,6 +1029,28 @@ func TestTestVolumeRotationStopsAtTheGenerationCap(t *testing.T) {
 	if err != nil || !reclaim.Detached || reclaim.Retired || reclaim.Reason() != TestVolumeReclaimOverCap {
 		t.Fatalf("last lease out: %+v %v", reclaim, err)
 	}
+
+	// The default allows one retired generation next to the current one.
+	fake = newRotatingFakeTestVolume(t)
+	draining, _ := mustAcquire(t, fake, "bbbbbbbbbbb1")
+	if _, err := fake.retireGeneration(0); err != nil {
+		t.Fatal(err)
+	}
+	third, _ := mustAcquire(t, fake, "bbbbbbbbbbb2")
+	fourth, _ := mustAcquire(t, fake, "bbbbbbbbbbb3")
+	fake.resident = 200 << 20
+	if reclaim, _ := fourth.Release(false); reclaim.Rotation.Reason != TestVolumeRotateGenerationCap || fake.currentGeneration() != 1 {
+		t.Fatalf("a third generation was started: %+v gen %d", reclaim, fake.currentGeneration())
+	}
+	// Once the retired generation is gone, the current one can retire.
+	if reclaim, _ := draining.Release(false); reclaim.Reason() != TestVolumeReclaimRetired {
+		t.Fatalf("draining release: %+v", reclaim)
+	}
+	fifth, _ := mustAcquire(t, fake, "bbbbbbbbbbb4")
+	if reclaim, _ := fifth.Release(false); reclaim.Rotation.Reason != TestVolumeRotateOverCap || fake.currentGeneration() != 2 {
+		t.Fatalf("rotation after the retired generation left: %+v gen %d", reclaim, fake.currentGeneration())
+	}
+	_, _ = third.Release(false)
 }
 
 // One memory check for each RotateCheck interval, whatever the lease count.

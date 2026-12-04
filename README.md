@@ -180,10 +180,12 @@ While test runs overlap there is no last run out, so the RAM disk has
 generations. A run that leaves a RAM disk past the reclaim size while other
 runs still use it retires that generation: new test runs start the next
 generation on a new RAM disk (the same mount point with `-N` after it), and
-the last run out of the retired generation detaches it at any size. At most
-three generations are mounted at once. While the swap thrash latch is set,
-new test runs keep the caller's `TMPDIR` and the last run out detaches the
-RAM disk at any size.
+the last run out of the retired generation detaches it at any size. A
+retired generation still grows with the churn of the runs left on it until
+they finish. At most two generations are mounted at once: while one retired
+generation still has runs, the current one stays current. While the swap
+thrash latch is set, new test runs keep the caller's `TMPDIR` and the last
+run out detaches the RAM disk at any size.
 
 A test that writes more temp data than the RAM disk holds, or that must keep
 its files on disk, keeps its own `TMPDIR`:

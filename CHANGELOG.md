@@ -23,7 +23,7 @@
   run that leaves a RAM disk past the reclaim size retires its generation:
   new runs start the next generation on a new RAM disk, the last run out of a
   retired generation detaches it at any size, a reclaim also detaches retired
-  generations that no run holds, and at most three are mounted at once. While
+  generations that no run holds, and at most two are mounted at once. While
   the latch is set, new test runs keep the caller's `TMPDIR`. Leases hold
   their generation's lock shared, create and reclaim take it exclusive, and a
   mount check makes sure no temp file lands on a bare mount point
