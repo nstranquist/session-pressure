@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nstranquist/session-pressure/internal/telemetry"
 	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
@@ -107,11 +108,29 @@ var resolvePressureWorkHelper = func() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	repair, err := sessionpressure.RepairInstalledArtifactModes(dir)
+	if err != nil {
+		return "", err
+	}
+	if repair.Repaired {
+		fmt.Fprintf(os.Stderr, "session-pressure: restored guard helper modes (helper %04o to 0555, directory %04o to 0700)\n", repair.FileModeBefore, repair.DirModeBefore)
+		_ = telemetry.RecordWorkRunEvent(telemetry.ArtifactRepairEvent, time.Now(), artifactRepairAttrs(repair))
+	}
 	artifact, err := sessionpressure.VerifyInstalledArtifact(dir)
 	if err != nil {
 		return "", err
 	}
 	return artifact.Path, nil
+}
+
+// artifactRepairAttrs records the modes found as octal digits (0755 is 755),
+// so a row reads the same as ls output. They are numbers, not paths.
+func artifactRepairAttrs(repair sessionpressure.ArtifactModeRepair) map[string]any {
+	octal := func(mode os.FileMode) int64 {
+		value, _ := strconv.ParseInt(strconv.FormatUint(uint64(mode.Perm()), 8), 10, 64)
+		return value
+	}
+	return map[string]any{"file_mode_before": octal(repair.FileModeBefore), "dir_mode_before": octal(repair.DirModeBefore)}
 }
 
 type pressureWorkRunOptions struct {

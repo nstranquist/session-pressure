@@ -262,7 +262,11 @@ func RecordResidentEvent(event string, at time.Time, attrs map[string]any) error
 // the test volume, recorded by the work run.
 const TestTmpdirEvent = "session.pressure.test_tmpdir"
 
-var workRunEvents = map[string]bool{TestTmpdirEvent: true}
+// ArtifactRepairEvent is one restore of the installed guard helper's modes
+// before a work run trusted it.
+const ArtifactRepairEvent = "session.pressure.artifact_repair"
+
+var workRunEvents = map[string]bool{TestTmpdirEvent: true, ArtifactRepairEvent: true}
 
 // RecordWorkRunEvent appends one product event from a work run. Unlike the
 // command event it is not a duplicate of what the ndev wrapper records, so

@@ -21,6 +21,9 @@ import (
 const artifactManifestSchemaVersion = 2
 const artifactManifestMinimumSchemaVersion = 1
 const artifactFileMode = 0o555
+
+// artifactDirMode keeps each content-addressed artifact directory private.
+const artifactDirMode = 0o700
 const ArtifactRollbackCount = 2
 
 const Version = "0.7.3"
@@ -217,7 +220,16 @@ func promoteArtifact(source, dir string, now time.Time) (InstalledArtifact, erro
 	}
 	artifactDir := filepath.Join(dir, "artifacts", "sha256-"+digest)
 	artifactPath := filepath.Join(artifactDir, residentHelperName)
-	if err := os.MkdirAll(artifactDir, 0o700); err != nil {
+	if err := os.MkdirAll(artifactDir, artifactDirMode); err != nil {
+		return InstalledArtifact{}, err
+	}
+	// MkdirAll keeps the mode of a directory that already exists, so a
+	// directory left by a copy that did not keep modes stays open unless it
+	// is set here.
+	if dirInfo, err := os.Lstat(artifactDir); err != nil || !dirInfo.IsDir() {
+		return InstalledArtifact{}, fmt.Errorf("promoted guard directory is not a directory")
+	}
+	if err := os.Chmod(artifactDir, artifactDirMode); err != nil {
 		return InstalledArtifact{}, err
 	}
 	existingInfo, statErr := os.Lstat(artifactPath)
@@ -497,6 +509,50 @@ func (entry artifactDirectoryEntry) Name() string         { return entry.name }
 func (artifactDirectoryEntry) IsDir() bool                { return true }
 func (artifactDirectoryEntry) Type() os.FileMode          { return os.ModeDir }
 func (artifactDirectoryEntry) Info() (os.FileInfo, error) { return nil, errors.New("not implemented") }
+
+// ArtifactModeRepair reports whether RepairInstalledArtifactModes changed the
+// installed helper's modes, and the modes it found.
+type ArtifactModeRepair struct {
+	Repaired       bool
+	FileModeBefore os.FileMode
+	DirModeBefore  os.FileMode
+}
+
+// RepairInstalledArtifactModes gives the installed helper its read/execute-only
+// mode and its directory its private mode back after a copy or restore that
+// did not keep modes. It acts only on the helper the manifest names at its
+// content-addressed path, and only while its bytes match the manifest digest.
+// Anything else is left as it is for VerifyInstalledArtifact to refuse, which
+// also hashes the helper again after a repair.
+func RepairInstalledArtifactModes(dir string) (ArtifactModeRepair, error) {
+	artifact, found, err := LoadInstalledArtifact(dir)
+	if err != nil || !found {
+		return ArtifactModeRepair{}, nil
+	}
+	artifactDir := filepath.Dir(artifact.Path)
+	dirInfo, err := os.Lstat(artifactDir)
+	if err != nil || !dirInfo.IsDir() {
+		return ArtifactModeRepair{}, nil
+	}
+	info, err := os.Lstat(artifact.Path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ArtifactModeRepair{}, nil
+	}
+	if info.Mode().Perm() == artifactFileMode && dirInfo.Mode().Perm() == artifactDirMode {
+		return ArtifactModeRepair{}, nil
+	}
+	digest, err := fileSHA256(artifact.Path)
+	if err != nil || digest != artifact.SHA256 {
+		return ArtifactModeRepair{}, nil
+	}
+	if err := os.Chmod(artifact.Path, artifactFileMode); err != nil {
+		return ArtifactModeRepair{}, fmt.Errorf("restore guard artifact mode: %w", err)
+	}
+	if err := os.Chmod(artifactDir, artifactDirMode); err != nil {
+		return ArtifactModeRepair{}, fmt.Errorf("restore guard artifact directory mode: %w", err)
+	}
+	return ArtifactModeRepair{Repaired: true, FileModeBefore: info.Mode().Perm(), DirModeBefore: dirInfo.Mode().Perm()}, nil
+}
 
 // VerifyInstalledArtifact validates the exact executable selected by the
 // manifest before a launchd install or CLI handoff trusts it.

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Work runs restore the guard helper's modes.** A copy or restore that
+  does not keep file modes could leave the installed helper writable, and
+  then every `work run` was refused. Before it trusts the helper, `work run`
+  now sets the helper back to read/execute-only and its directory back to
+  private, but only while the helper's bytes still match the installed
+  digest. A changed helper is still refused. Each restore prints one line
+  and records `session.pressure.artifact_repair` with the modes it found.
+  Installing the helper also makes an existing artifact directory private
+  again.
 - **Test runs get TMPDIR on their own volume.** On macOS, `work run` for the
   `test` and `express-test` classes sets the command's `TMPDIR` to a
   directory of its own on an APFS RAM disk (mount point in `/private/tmp`,
