@@ -21,9 +21,11 @@ const (
 	hdiutilPath   = "/usr/bin/hdiutil"
 	newfsAPFSPath = "/sbin/newfs_apfs"
 	diskutilPath  = "/usr/sbin/diskutil"
-	// ramDiskMaxBytes caps the RAM disk at the smaller of this and a quarter
-	// of physical memory. Memory is used only as files are written.
-	ramDiskMaxBytes = 8 << 30
+	// ramDiskBudgetBytes caps the memory of all RAM disk generations
+	// together at the smaller of this and a quarter of physical memory. Each
+	// generation gets an equal share. Memory is used only as files are
+	// written.
+	ramDiskBudgetBytes = 8 << 30
 	// ramDiskVolumeWait bounds the wait for the new APFS volume to appear.
 	ramDiskVolumeWait = 5 * time.Second
 	// ramDiskMountOptions keep the volume out of Finder, avoid read-side atime
@@ -74,13 +76,13 @@ func runDiskTool(ctx context.Context, name string, args ...string) (string, erro
 
 var wholeDiskDevice = regexp.MustCompile(`^/dev/disk[0-9]+$`)
 
-// ramDiskSectors is the RAM disk size in 512-byte sectors.
+// ramDiskSectors is the size of one RAM disk generation in 512-byte sectors.
 func ramDiskSectors() int64 {
-	size := int64(ramDiskMaxBytes)
+	budget := int64(ramDiskBudgetBytes)
 	if physical, err := unix.SysctlUint64("hw.memsize"); err == nil && physical > 0 {
-		size = min(size, int64(physical/4))
+		budget = min(budget, int64(physical/4))
 	}
-	return size / 512
+	return testVolumeGenerationBytes(budget, testVolumeMaxGenerations) / 512
 }
 
 // createRAMDisk attaches a RAM disk, makes an APFS volume on it owned by this

@@ -183,7 +183,10 @@ generation on a new RAM disk (the same mount point with `-N` after it), and
 the last run out of the retired generation detaches it at any size. A
 retired generation still grows with the churn of the runs left on it until
 they finish. At most two generations are mounted at once: while one retired
-generation still has runs, the current one stays current. While the swap
+generation still has runs, the current one stays current. Each generation
+gets half of the size cap, so the two together never take more memory than
+the cap. A long test run cannot move to a new generation, so its churn can
+still grow its own RAM disk to that half. While the swap
 thrash latch is set, new test runs keep the caller's `TMPDIR` and the last
 run out detaches the RAM disk at any size.
 

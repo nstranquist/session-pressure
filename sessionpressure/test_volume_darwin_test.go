@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestRAMDiskMountOptionsIncludeNoAtimeAndSecurityFlags(t *testing.T) {
@@ -24,6 +26,22 @@ func TestRAMDiskMountOptionsIncludeNoAtimeAndSecurityFlags(t *testing.T) {
 
 // TestRAMDiskVolumeLifecycle creates a real RAM disk. It runs only when
 // SESSION_PRESSURE_RAMDISK_TEST=1, because it attaches a system disk device.
+func TestRAMDiskGenerationsFitTheBudget(t *testing.T) {
+	budget := int64(ramDiskBudgetBytes)
+	physical, err := unix.SysctlUint64("hw.memsize")
+	if err != nil || physical == 0 {
+		t.Fatalf("hw.memsize: %d, %v", physical, err)
+	}
+	budget = min(budget, int64(physical/4))
+	size := ramDiskSectors() * 512
+	if size <= 0 || size*testVolumeMaxGenerations > budget {
+		t.Fatalf("RAM disk %d bytes x %d generations exceeds the %d byte budget", size, testVolumeMaxGenerations, budget)
+	}
+	if size < budget/testVolumeMaxGenerations-512 {
+		t.Fatalf("RAM disk %d bytes is smaller than its %d byte share", size, budget/testVolumeMaxGenerations)
+	}
+}
+
 func TestRAMDiskVolumeLifecycle(t *testing.T) {
 	if os.Getenv("SESSION_PRESSURE_RAMDISK_TEST") != "1" {
 		t.Skip("set SESSION_PRESSURE_RAMDISK_TEST=1 to attach a real RAM disk")

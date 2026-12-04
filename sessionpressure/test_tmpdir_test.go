@@ -1015,6 +1015,23 @@ func TestTestVolumeRotatesWhileLeasesOverlap(t *testing.T) {
 
 // When the most RAM disks allowed are mounted, the current generation stays
 // current and grows; its last lease out still detaches it past the size.
+func TestTestVolumeGenerationBytesSplitsTheBudget(t *testing.T) {
+	const budget = int64(8 << 30)
+	for _, c := range []struct {
+		generations int
+		want        int64
+	}{{0, budget}, {1, budget}, {2, budget / 2}, {3, budget / 3}} {
+		if got := testVolumeGenerationBytes(budget, c.generations); got != c.want {
+			t.Fatalf("testVolumeGenerationBytes(%d, %d) = %d, want %d", budget, c.generations, got, c.want)
+		}
+	}
+	// Every generation that can be mounted at once at its full size stays
+	// within the budget.
+	if all := testVolumeGenerationBytes(budget, testVolumeMaxGenerations) * testVolumeMaxGenerations; all > budget {
+		t.Fatalf("%d generations hold %d bytes, more than the %d budget", testVolumeMaxGenerations, all, budget)
+	}
+}
+
 func TestTestVolumeRotationStopsAtTheGenerationCap(t *testing.T) {
 	fake := newRotatingFakeTestVolume(t)
 	fake.MaxGenerations = 1

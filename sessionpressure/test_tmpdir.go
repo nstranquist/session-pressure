@@ -163,9 +163,10 @@ const (
 	testVolumeRotateCheck = 10 * time.Second
 	// testVolumeMaxGenerations caps the RAM disks mounted at once: the
 	// current generation and one retired generation that still holds leases.
-	// Each RAM disk can grow to its full size, so more generations would
-	// raise the most memory the test volume can take. A live lease can hold
-	// hundreds of MB of build files, so the RAM disk stays full size.
+	// Each generation gets an equal share of the memory budget
+	// (testVolumeGenerationBytes), so more generations would mean smaller
+	// RAM disks. A live lease can hold hundreds of MB of build files, so two
+	// is the most that keeps each one large enough.
 	testVolumeMaxGenerations = 2
 	// testVolumeGenerationLockWait bounds the wait for the generation lock,
 	// which holders keep only to read and write one small file.
@@ -274,6 +275,19 @@ func mountedSeparateDevice(path string) bool {
 	stat, ok1 := info.Sys().(*syscall.Stat_t)
 	parentStat, ok2 := parentInfo.Sys().(*syscall.Stat_t)
 	return ok1 && ok2 && stat.Dev != parentStat.Dev
+}
+
+// testVolumeGenerationBytes is the size of one RAM disk generation: an
+// equal share of budget, the most memory the test volume may hold. APFS on a
+// RAM disk keeps the memory of deleted files, so under steady churn a
+// generation grows to its full size, and a live lease cannot move to the
+// next one. The share keeps all generations that can be mounted at once
+// within the budget.
+func testVolumeGenerationBytes(budget int64, generations int) int64 {
+	if generations > 1 {
+		budget /= int64(generations)
+	}
+	return budget
 }
 
 // generationSuffix is "" for generation 0, so that generation 0 keeps the
