@@ -122,7 +122,7 @@ func TestRemoteArtifactRootUsesSandboxWritableArtifactsDir(t *testing.T) {
 		t.Fatalf("remoteArtifactRoot = %q, want /srv/build/artifacts/pressure-abc123", root)
 	}
 	if strings.HasPrefix(root, "/srv/build/candidates/") {
-		t.Fatalf("artifact root must not live under /srv/build/candidates (0700 builder-owned in sandbox): %q", root)
+		t.Fatalf("artifact root must not live under /srv/build/candidates (the job's user may not write it): %q", root)
 	}
 	if got := remoteArtifactPrep(root, ""); got != "" {
 		t.Fatalf("expected empty prep when output is empty, got %q", got)

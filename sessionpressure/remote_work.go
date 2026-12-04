@@ -747,11 +747,9 @@ func TryRemoteWork(dir string, options WorkRunOptions, streams WorkRunStreams) (
 		recordControlEvent(dir, event)
 	}()
 	remote := "/srv/build/candidates/pressure-" + job
-	// Sandboxed runner jobs (gaterunner systemd units) execute in a copied
-	// worktree under /srv/build/scheduler/work as an unprivileged pool user.
-	// They cannot write into /srv/build/candidates/pressure-<job> (0700
-	// builder), but /srv/build/artifacts is ACL-writable by every pool user,
-	// mounted ReadWritePaths, and reclaimed back to builder on job exit.
+	// A runner can run the job as a user that cannot write the candidate
+	// directory, so build outputs go to the job's own artifact root
+	// (remoteArtifactRoot) instead.
 	artifactRoot := remoteArtifactRoot(job)
 	preflight, err := remoteBuildPreflight(profile, policy.Host, policy.DarwinCompilerSHA256, artifactRoot)
 	if err != nil {
