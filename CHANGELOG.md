@@ -9,8 +9,12 @@
   fit). Test temp files then no longer share file system commits with the
   agent stores. This is for the fsync stalls that the
   `mac-resource-headroom-v4` rule could only hold new work against.
-  `GOTMPDIR` stays on the caller's temp directory unless the caller set it,
-  so the go command's build files stay out of memory. The directory is
+  The run also removes a `GOTMPDIR` that is empty or names a system temp
+  directory, so Go test temp directories and the go command's build files go
+  to the lease directory too. (The first version set `GOTMPDIR` to the
+  caller's temp directory, which kept Go test temp files off the RAM disk.)
+  A `GOTMPDIR` that the caller chose keeps the caller's temp directories, as
+  a caller `TMPDIR` does, with the reason `caller_gotmpdir`. The directory is
   removed when the run ends. The RAM disk keeps the memory of the most data
   it held at once, so the last run out removes lease directories that killed
   runs left behind and detaches the RAM disk past the reclaim size, or at any

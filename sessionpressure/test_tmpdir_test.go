@@ -104,6 +104,11 @@ func TestTestTmpdirDecision(t *testing.T) {
 		{"env inherit", WorkClassTest, "", []string{TestTmpdirEnv + "=inherit", userTemp}, TestTmpdirOff, TestTmpdirReasonEnv, true},
 		{"caller TMPDIR", WorkClassTest, "", []string{"TMPDIR=/Users/me/tmp"}, TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true},
 		{"nested user temp of another user", WorkClassTest, "", []string{"TMPDIR=/var/folders/aa/bb/T/x"}, TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true},
+		{"caller GOTMPDIR", WorkClassTest, "", []string{userTemp, "GOTMPDIR=/Volumes/build"}, TestTmpdirCaller, TestTmpdirReasonCallerGotmpdir, true},
+		{"caller TMPDIR wins over caller GOTMPDIR", WorkClassTest, "", []string{"TMPDIR=/Users/me/tmp", "GOTMPDIR=/Volumes/build"}, TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true},
+		{"system GOTMPDIR", WorkClassExpressTest, "", []string{userTemp, "GOTMPDIR=/private/tmp/"}, TestTmpdirIsolated, "", true},
+		{"empty GOTMPDIR", WorkClassTest, "", []string{userTemp, "GOTMPDIR="}, TestTmpdirIsolated, "", true},
+		{"env inherit wins over caller GOTMPDIR", WorkClassTest, "", []string{TestTmpdirEnv + "=inherit", "GOTMPDIR=/Volumes/build"}, TestTmpdirOff, TestTmpdirReasonEnv, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			placement, reason, applies := testTmpdirDecision(tc.class, tc.mode, tc.environ)
@@ -338,8 +343,8 @@ func TestPrepareTestTmpdirPointsTMPDIRAtTheLease(t *testing.T) {
 		t.Fatalf("setup %+v TMPDIR=%q", setup, tmpdir)
 	}
 	joined := strings.Join(setup.environment, "\n")
-	if strings.Count(joined, "TMPDIR=") != 2 || !strings.Contains(joined, "GOTMPDIR=/private/tmp/") {
-		t.Fatalf("want one TMPDIR and GOTMPDIR on the caller's temp directory: %v", setup.environment)
+	if strings.Count(joined, "TMPDIR=") != 1 || strings.Contains(joined, "GOTMPDIR") {
+		t.Fatalf("want one TMPDIR and no GOTMPDIR: %v", setup.environment)
 	}
 	setup.release(coordinator, &stderr)
 	if len(reports) != 2 || reports[0].Action != TestTmpdirActionLease || reports[0].Placement != TestTmpdirIsolated ||
@@ -383,27 +388,31 @@ func TestPrepareTestTmpdirPointsTMPDIRAtTheLease(t *testing.T) {
 	}
 }
 
-func TestIsolatedTestEnvironmentKeepsGoBuildFilesOnTheCallerVolume(t *testing.T) {
+func TestIsolatedTestEnvironmentRemovesGOTMPDIR(t *testing.T) {
+	const lease = "/private/tmp/pressure-tests-501/0123456789ab"
 	for _, tc := range []struct {
 		name    string
 		environ []string
-		want    string
 	}{
-		{"user temp", []string{"TMPDIR=/var/folders/aa/bb/T/"}, "/var/folders/aa/bb/T/"},
-		{"unset TMPDIR", nil, "/tmp"},
-		{"caller GOTMPDIR kept", []string{"TMPDIR=/tmp", "GOTMPDIR=/Volumes/build"}, "/Volumes/build"},
-		{"empty GOTMPDIR replaced", []string{"TMPDIR=/private/tmp", "GOTMPDIR="}, "/private/tmp"},
+		{"user temp", []string{"HOME=/h", "TMPDIR=/var/folders/aa/bb/T/"}},
+		{"unset TMPDIR", []string{"HOME=/h"}},
+		{"empty GOTMPDIR", []string{"HOME=/h", "TMPDIR=/private/tmp", "GOTMPDIR="}},
+		{"system GOTMPDIR twice", []string{"HOME=/h", "GOTMPDIR=/tmp", "TMPDIR=/tmp", "GOTMPDIR=/private/tmp"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			environment := isolatedTestEnvironment(tc.environ, "/private/tmp/pressure-tests-501/0123456789ab")
-			if got, _ := environValue(environment, "GOTMPDIR"); got != tc.want {
-				t.Fatalf("GOTMPDIR %q, want %q", got, tc.want)
+			environment := isolatedTestEnvironment(tc.environ, lease)
+			joined := strings.Join(environment, "\n")
+			if strings.Contains(joined, "GOTMPDIR") {
+				t.Fatalf("GOTMPDIR kept: %v", environment)
 			}
-			if got, _ := environValue(environment, "TMPDIR"); got != "/private/tmp/pressure-tests-501/0123456789ab" {
+			if strings.Count(joined, "TMPDIR=") != 1 {
+				t.Fatalf("TMPDIR set more than once: %v", environment)
+			}
+			if got, _ := environValue(environment, "TMPDIR"); got != lease {
 				t.Fatalf("TMPDIR %q", got)
 			}
-			if strings.Count(strings.Join(environment, "\n"), "GOTMPDIR=") != 1 {
-				t.Fatalf("GOTMPDIR set twice: %v", environment)
+			if got, _ := environValue(environment, "HOME"); got != "/h" {
+				t.Fatalf("other variables changed: %v", environment)
 			}
 		})
 	}
@@ -487,8 +496,8 @@ func TestRunWorkCommandGivesTestLeasesTheVolume(t *testing.T) {
 	if !strings.HasPrefix(childTmpdir, fake.mountPoint()+string(filepath.Separator)) {
 		t.Fatalf("child TMPDIR %q is not a lease dir under %q", childTmpdir, fake.mountPoint())
 	}
-	if childGoTmpdir != "/private/tmp" {
-		t.Fatalf("child GOTMPDIR %q is not the caller TMPDIR", childGoTmpdir)
+	if childGoTmpdir != "" {
+		t.Fatalf("child GOTMPDIR %q, want it removed", childGoTmpdir)
 	}
 	if _, err := os.Stat(childTmpdir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lease dir outlived the run: %v", err)
@@ -530,6 +539,8 @@ func TestWorkEventTmpdirVocabulary(t *testing.T) {
 		{"isolated", "mounted", true},
 		{"isolated", "created", true},
 		{"caller", "caller_tmpdir", true},
+		{"caller", "caller_gotmpdir", true},
+		{"isolated", "caller_gotmpdir", false},
 		{"off", "env", true},
 		{"unavailable", "lock_timeout", true},
 		{"unavailable", "memory_pressure", true},
@@ -754,5 +765,51 @@ func TestStaticTestVolumeFailsClosedWhenNotSeparateDevice(t *testing.T) {
 	vol := NewStaticTestVolume(t.TempDir(), plainDir)
 	if _, reason, err := vol.Acquire(context.Background(), "0123456789abcdef"); err == nil || reason != TestTmpdirReasonCreateFailed {
 		t.Fatalf("unmounted static volume acquire: reason=%q err=%v, want create_failed error", reason, err)
+	}
+}
+
+// goTempDirHelperEnv makes TestHelperPrintsGoTestTempDir print its
+// t.TempDir; any other run skips it.
+const goTempDirHelperEnv = "SESSION_PRESSURE_GO_TEMPDIR_HELPER"
+
+// TestHelperPrintsGoTestTempDir is the child of
+// TestRunWorkCommandPutsGoTestTempDirsOnTheVolume.
+func TestHelperPrintsGoTestTempDir(t *testing.T) {
+	if os.Getenv(goTempDirHelperEnv) != "1" {
+		t.Skip("child of TestRunWorkCommandPutsGoTestTempDirsOnTheVolume")
+	}
+	os.Stdout.WriteString("GO_TEMPDIR=" + t.TempDir() + "\n")
+}
+
+// TestRunWorkCommandPutsGoTestTempDirsOnTheVolume runs a real Go test binary
+// (this one) as a test lease and checks where its t.TempDir lands. The first
+// version set GOTMPDIR to the caller's temp directory, and Go test binaries
+// make t.TempDir under GOTMPDIR, so every Go test temp file stayed off the
+// volume while TMPDIR pointed at it.
+func TestRunWorkCommandPutsGoTestTempDirsOnTheVolume(t *testing.T) {
+	fake := newFakeTestVolume(t)
+	coordinator := NewWorkCoordinator(t.TempDir(), testWorkLimits()).WithTestVolume(fake.TestVolume, nil)
+	t.Setenv("TMPDIR", "/private/tmp")
+	// An agent shell has no GOTMPDIR; a gate that sets one must not decide
+	// this test.
+	t.Setenv("GOTMPDIR", "")
+	os.Unsetenv("GOTMPDIR")
+	t.Setenv(TestTmpdirEnv, "")
+	t.Setenv(WorkOperationEnv, "")
+	t.Setenv(goTempDirHelperEnv, "1")
+	var stdout, stderr bytes.Buffer
+	code, err := RunWorkCommand(coordinator,
+		WorkRunOptions{Class: WorkClassTest, Wait: testWaitNotUnderTest, Command: []string{os.Args[0], "-test.run=^TestHelperPrintsGoTestTempDir$", "-test.count=1"}},
+		func() Admission { return Admission{Allowed: true, Level: LevelNormal} }, time.Millisecond,
+		WorkRunStreams{Stdout: &stdout, Stderr: &stderr, CommandFactory: func(target string, args []string) (*exec.Cmd, io.WriteCloser, error) {
+			return exec.Command(target, args...), nil, nil
+		}})
+	if code != 0 || err != nil {
+		t.Fatalf("code=%d err=%v stdout=%q stderr=%q", code, err, stdout.String(), stderr.String())
+	}
+	_, rest, found := strings.Cut(stdout.String(), "GO_TEMPDIR=")
+	dir, _, _ := strings.Cut(rest, "\n")
+	if !found || !strings.HasPrefix(dir, fake.mountPoint()+string(filepath.Separator)) {
+		t.Fatalf("child t.TempDir %q is not on the volume %q (stdout %q)", dir, fake.mountPoint(), stdout.String())
 	}
 }

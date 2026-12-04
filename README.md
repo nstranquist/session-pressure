@@ -165,8 +165,10 @@ On macOS, `work run --class test` and `--class express-test` point the
 command's `TMPDIR` at a directory of its own on an APFS RAM disk mounted in
 `/private/tmp`. Test temp files then do not share file system commits with
 the agent stores. The directory is removed when the run ends.
-`GOTMPDIR` stays on the caller's temp directory, unless the caller set it, so
-the go command's build files do not take memory.
+The run also removes a `GOTMPDIR` that is empty or names a system temp
+directory, so Go temp files go to the lease directory too: test temp
+directories and the go command's build files. Build files take memory there
+until the run ends.
 
 Files on the RAM disk take memory, and the RAM disk keeps the memory of the
 most data it held at once. Its size is capped at a share of physical memory.
@@ -182,6 +184,7 @@ its files on disk, keeps its own `TMPDIR`:
 |---|---|
 | `SESSION_PRESSURE_TEST_TMPDIR=inherit` | This run keeps the caller's `TMPDIR` |
 | A `TMPDIR` that is not the system default | The run keeps it |
+| A `GOTMPDIR` that is not a system temp directory | The run keeps it and the caller's `TMPDIR` |
 | `work_limits.test_tmpdir: "inherit"` in `policy.json` | The RAM disk is off for this host |
 
 If the RAM disk cannot be used, the run keeps the caller's `TMPDIR` and says

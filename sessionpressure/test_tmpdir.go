@@ -42,7 +42,8 @@ type TestTmpdirPlacement string
 const (
 	// TestTmpdirIsolated: a lease directory on the test volume.
 	TestTmpdirIsolated TestTmpdirPlacement = "isolated"
-	// TestTmpdirCaller: the caller set its own TMPDIR, which the run keeps.
+	// TestTmpdirCaller: the caller set its own TMPDIR or GOTMPDIR, and the
+	// run keeps both.
 	TestTmpdirCaller TestTmpdirPlacement = "caller"
 	// TestTmpdirOff: the policy or the caller turned the volume off.
 	TestTmpdirOff TestTmpdirPlacement = "off"
@@ -56,6 +57,7 @@ const (
 	TestTmpdirReasonMounted        = "mounted"
 	TestTmpdirReasonCreated        = "created"
 	TestTmpdirReasonCallerTmpdir   = "caller_tmpdir"
+	TestTmpdirReasonCallerGotmpdir = "caller_gotmpdir"
 	TestTmpdirReasonPolicy         = "policy"
 	TestTmpdirReasonEnv            = "env"
 	TestTmpdirReasonLockTimeout    = "lock_timeout"
@@ -68,7 +70,7 @@ const (
 
 var testTmpdirReasons = map[TestTmpdirPlacement][]string{
 	TestTmpdirIsolated: {TestTmpdirReasonMounted, TestTmpdirReasonCreated},
-	TestTmpdirCaller:   {TestTmpdirReasonCallerTmpdir},
+	TestTmpdirCaller:   {TestTmpdirReasonCallerTmpdir, TestTmpdirReasonCallerGotmpdir},
 	TestTmpdirOff:      {TestTmpdirReasonPolicy, TestTmpdirReasonEnv},
 	TestTmpdirUnavailable: {TestTmpdirReasonLockTimeout, TestTmpdirReasonCreateFailed, TestTmpdirReasonNotMounted,
 		TestTmpdirReasonLeaseDirFailed, TestTmpdirReasonUnsafeMount, TestTmpdirReasonMemoryPressure},
@@ -460,6 +462,11 @@ func testTmpdirDecision(class WorkClass, mode string, environ []string) (placeme
 	if value, _ := environValue(environ, "TMPDIR"); !systemTempDir(value) {
 		return TestTmpdirCaller, TestTmpdirReasonCallerTmpdir, true
 	}
+	// Go test binaries make t.TempDir under GOTMPDIR when it is set, so a
+	// GOTMPDIR that the caller chose is a temp directory choice like TMPDIR.
+	if value, _ := environValue(environ, "GOTMPDIR"); !systemTempDir(value) {
+		return TestTmpdirCaller, TestTmpdirReasonCallerGotmpdir, true
+	}
 	return TestTmpdirIsolated, "", true
 }
 
@@ -487,6 +494,11 @@ func environValue(environ []string, name string) (string, bool) {
 }
 
 func withEnvironValue(environ []string, name, value string) []string {
+	return append(withoutEnvironValue(environ, name), name+"="+value)
+}
+
+// withoutEnvironValue removes every entry of name.
+func withoutEnvironValue(environ []string, name string) []string {
 	out := make([]string, 0, len(environ)+1)
 	for _, entry := range environ {
 		if key, _, found := strings.Cut(entry, "="); found && key == name {
@@ -494,7 +506,7 @@ func withEnvironValue(environ []string, name, value string) []string {
 		}
 		out = append(out, entry)
 	}
-	return append(out, name+"="+value)
+	return out
 }
 
 // testTmpdirSetup is one run's TMPDIR placement and, when isolated, its lease.
@@ -544,19 +556,15 @@ func prepareTestTmpdir(coordinator *WorkCoordinator, class WorkClass, operationI
 	return setup
 }
 
-// isolatedTestEnvironment points TMPDIR at the lease directory. The go
-// command builds packages and test binaries in GOTMPDIR, or in TMPDIR when
-// GOTMPDIR is unset; those files are large and are not synced, so they stay
-// in the caller's temp directory and out of the RAM disk.
+// isolatedTestEnvironment points TMPDIR at the lease directory and removes
+// GOTMPDIR, which testTmpdirDecision only lets through empty or set to a
+// system temp directory. Go test binaries make t.TempDir under GOTMPDIR when
+// it is set, so a GOTMPDIR left on the caller's temp directory would keep
+// every Go test temp file off the volume. Without it, Go temp files follow
+// TMPDIR: test temp directories and the go command's build files both go to
+// the lease directory and are removed with it.
 func isolatedTestEnvironment(environment []string, leaseDir string) []string {
-	if value, _ := environValue(environment, "GOTMPDIR"); value == "" {
-		callerTemp, _ := environValue(environment, "TMPDIR")
-		if callerTemp == "" {
-			callerTemp = "/tmp"
-		}
-		environment = withEnvironValue(environment, "GOTMPDIR", callerTemp)
-	}
-	return withEnvironValue(environment, "TMPDIR", leaseDir)
+	return withEnvironValue(withoutEnvironValue(environment, "GOTMPDIR"), "TMPDIR", leaseDir)
 }
 
 // testVolumeMemoryPressure reports whether the latest fresh sample has the
