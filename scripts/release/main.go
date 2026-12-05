@@ -47,8 +47,11 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "promote" {
 		return promote(args[1:])
 	}
+	if len(args) > 0 && args[0] == "repair" {
+		return repair(args[1:])
+	}
 	if len(args) == 0 {
-		return errors.New("usage: release build|install|promote|app-status|install-app|app-maintain [flags]")
+		return errors.New("usage: release build|install|promote|repair|app-status|install-app|app-maintain [flags]")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	out := f.String("out", "", "bundle directory")
@@ -256,9 +259,15 @@ func buildInDir(workDir, out, platform string) error {
 }
 func verify(dir string) (manifest, error) { return verifyBundle(dir, false) }
 
-// Older active releases predate the fleet selector. Verify every artifact they
-// shipped; new candidate bundles must still contain the selector.
-func verifyBundle(dir string, allowLegacy bool) (manifest, error) {
+// releaseFileError is one release artifact that is missing, is not a regular
+// executable file, or does not have its manifest digest. For the active
+// release, repair can put back the recorded bytes.
+type releaseFileError struct{ Name, Problem string }
+
+func (e *releaseFileError) Error() string { return e.Problem + ": " + e.Name }
+
+// readManifest reads a bundle's release.json without checking its files.
+func readManifest(dir string) (manifest, error) {
 	var m manifest
 	f, e := os.Open(filepath.Join(dir, "release.json"))
 	if e != nil {
@@ -275,32 +284,59 @@ func verifyBundle(dir string, allowLegacy bool) (manifest, error) {
 	if e = json.Unmarshal(raw, &m); e != nil {
 		return m, e
 	}
+	return m, nil
+}
+
+// releaseNames returns the artifacts a manifest records, in release order.
+// Older active releases predate the fleet selector, so with allowLegacy a
+// manifest without it lists the other five.
+func releaseNames(m manifest, allowLegacy bool) ([]string, error) {
 	rev, e := hex.DecodeString(m.Revision)
-	expectedFiles := len(names)
-	if allowLegacy && m.Files["gaterunner-fleet"] == "" {
-		expectedFiles--
-	}
-	if e != nil || len(rev) != 20 || len(m.Files) != expectedFiles {
-		return m, errors.New("invalid release identity")
-	}
-	if m.OS == "darwin" && !m.CGOEnabled {
-		return m, errors.New("Darwin release lacks native SMART support")
-	}
+	out := make([]string, 0, len(names))
 	for _, name := range names {
 		if allowLegacy && name == "gaterunner-fleet" && m.Files[name] == "" {
 			continue
 		}
+		if sum, err := hex.DecodeString(m.Files[name]); err != nil || len(sum) != sha256.Size {
+			e = errors.New("missing digest")
+		}
+		out = append(out, name)
+	}
+	if e != nil || len(rev) != 20 || len(m.Files) != len(out) {
+		return nil, errors.New("invalid release identity")
+	}
+	return out, nil
+}
+
+// Older active releases predate the fleet selector. Verify every artifact they
+// shipped; new candidate bundles must still contain the selector.
+func verifyBundle(dir string, allowLegacy bool) (manifest, error) {
+	m, e := readManifest(dir)
+	if e != nil {
+		return m, e
+	}
+	recorded, e := releaseNames(m, allowLegacy)
+	if e != nil {
+		return m, e
+	}
+	if m.OS == "darwin" && !m.CGOEnabled {
+		return m, errors.New("Darwin release lacks native SMART support")
+	}
+	for _, name := range recorded {
 		path := filepath.Join(dir, name)
 		info, e := os.Lstat(path)
+		if errors.Is(e, os.ErrNotExist) {
+			return m, &releaseFileError{name, "release binary missing"}
+		}
 		if e != nil {
 			return m, e
 		}
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-			return m, errors.New("release binary is not regular executable")
+			return m, &releaseFileError{name, "release binary is not regular executable"}
 		}
 		sum, e := digest(path)
 		if e != nil || sum != m.Files[name] {
-			return m, fmt.Errorf("release digest mismatch: %s", name)
+			return m, &releaseFileError{name, "release digest mismatch"}
 		}
 		bi, e := buildinfo.ReadFile(path)
 		if e != nil {
@@ -318,6 +354,41 @@ func verifyBundle(dir string, allowLegacy bool) (manifest, error) {
 		}
 	}
 	return m, nil
+}
+
+// verifyActiveRelease verifies the release that the current link names.
+// When one of its files differs from release.json, the error names the
+// repair commands.
+func verifyActiveRelease(prefix, store, revision string) (manifest, error) {
+	a, err := verifyBundle(filepath.Join(store, revision), true)
+	var fileErr *releaseFileError
+	if errors.As(err, &fileErr) {
+		return a, fmt.Errorf("verify active release: %w; %s", err, repairHint(prefix))
+	}
+	if err != nil {
+		return a, fmt.Errorf("verify active release: %w", err)
+	}
+	if a.Revision != revision {
+		return a, errors.New("active release identity mismatch")
+	}
+	return a, nil
+}
+
+// lockReleaseStore takes the store's install lock, which install and repair
+// share. The kernel releases it if the process exits or crashes.
+func lockReleaseStore(store string) (func(), error) {
+	lock, e := os.OpenFile(filepath.Join(store, "install.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return nil, e
+	}
+	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("release install already active: %w", e)
+	}
+	return func() {
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = lock.Close()
+	}, nil
 }
 func copyFile(from, to string) error {
 	in, e := os.Open(from)
@@ -385,16 +456,11 @@ func install(dir, prefix, expected string, allowRollback bool) error {
 	if e = os.MkdirAll(store, 0700); e != nil {
 		return e
 	}
-	// Kernel lock releases automatically if the installer exits or crashes.
-	lock, e := os.OpenFile(filepath.Join(store, "install.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	unlock, e := lockReleaseStore(store)
 	if e != nil {
 		return e
 	}
-	defer lock.Close()
-	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
-		return fmt.Errorf("release install already active: %w", e)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlock()
 	current := filepath.Join(store, "current")
 	previous, readErr := os.Readlink(current)
 	var active *manifest
@@ -403,12 +469,9 @@ func install(dir, prefix, expected string, allowRollback bool) error {
 		if decodeErr != nil || len(id) != 20 || filepath.Base(previous) != previous {
 			return errors.New("invalid installed authority link")
 		}
-		a, err := verifyBundle(filepath.Join(store, previous), true)
+		a, err := verifyActiveRelease(prefix, store, previous)
 		if err != nil {
-			return fmt.Errorf("verify active release: %w", err)
-		}
-		if a.Revision != previous {
-			return errors.New("active release identity mismatch")
+			return err
 		}
 		active = &a
 	} else if !os.IsNotExist(readErr) {

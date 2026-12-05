@@ -287,6 +287,30 @@ func RecordWorkRunEvent(event string, at time.Time, attrs map[string]any) error 
 	return appendProductEvent(e)
 }
 
+// ReleaseRepairEvent is one check or repair of the active CLI release
+// against its release.json, recorded by session-pressure-release repair.
+const ReleaseRepairEvent = "session.pressure.release_repair"
+
+var releaseEvents = map[string]bool{ReleaseRepairEvent: true}
+
+// RecordReleaseEvent appends one product event from the release tool.
+// started is when the command began; ok is false for a refusal, a failure or
+// a check that found files that differ. attrs must hold numbers, booleans
+// and closed-vocabulary labels only.
+func RecordReleaseEvent(event string, started time.Time, ok bool, attrs map[string]any) error {
+	if productTelemetryOff() {
+		return nil
+	}
+	if !releaseEvents[event] {
+		return fmt.Errorf("unknown release event %q", event)
+	}
+	e := Event{SchemaVersion: 1, Event: event, TS: started.UTC().Format(time.RFC3339Nano), Source: ProductSourceID, Surface: "session-pressure-release", DurationUS: time.Since(started).Microseconds(), OK: &ok, Privacy: "local", Attrs: attrs}
+	if len(ValidateEventPrivacy(e)) > 0 {
+		return fmt.Errorf("release event failed privacy validation")
+	}
+	return appendProductEvent(e)
+}
+
 // appendProductEvent appends one validated event to a PID shard of the
 // product source, with the shard's attempt journal around the write.
 func appendProductEvent(e Event) error {

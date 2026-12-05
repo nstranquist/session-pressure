@@ -69,6 +69,47 @@ local `session-pressure` git `HEAD` (override with `SESSION_PRESSURE_SOURCE_REPO
 or disable with `SESSION_PRESSURE_SOURCE_REPO=off`) and stays silent on packaged
 or non-git hosts.
 
+### Check and repair the active release
+
+Promotion first verifies the active release against its `release.json`. If a
+file there was changed by hand (for example a binary copied over
+`~/.local/bin/session-pressure`, which writes through the link into the
+release), promotion stops with `release digest mismatch: <file>` and names
+these commands:
+
+```sh
+# List each active release file that differs from release.json (read-only)
+go run ./scripts/release repair --check --prefix ~/.local/bin
+
+# Rebuild the recorded revision and restore the recorded bytes
+go run ./scripts/release repair --prefix ~/.local/bin
+```
+
+`--check` reports each file as `changed`, `missing`, `not_regular`,
+`not_executable` or `unreadable`, and exits 1 when any file differs.
+
+`repair` holds the install lock for the whole run. It clones the recorded
+revision from `--repo` (default: the checkout it runs in) into a clean
+temporary directory and runs that revision's own
+`go run ./scripts/release build`, so the build arguments are the ones that
+made the release. It restores a file only when the rebuilt file has the
+digest that `release.json` records. It never writes `release.json` and has
+no force option. Each replaced file is kept under
+`.session-pressure-releases/repair-<time>/` (a hard link, so the release name
+is replaced in one rename), and `repair-<time>.json` records what changed.
+
+If a file that differs does not rebuild to its recorded digest, repair
+refuses with `rebuild_mismatch`, names the files and the Go versions it
+found, and changes nothing. That happens after a Go, Xcode or SDK update, or
+for a release built on the gate runner. Rebuild there and pass the bundle
+with `--bundle DIR`: the same digest rule applies. Other refusals are
+`no_active_release`, `store_busy` (an install or repair holds the lock),
+`invalid_manifest`, `revision_not_in_repo` (fetch it first),
+`rebuild_failed` and `bundle_unreadable`. Each check and repair records the
+`session.pressure.release_repair` product event: mode, outcome, reason code,
+file counts by state, rebuild source and match count, and whether the Go
+versions agree. It holds no paths, file names or digests.
+
 ## Manual runner build and guarded install details
 
 Build Go binaries on the inventory-selected active runner (currently

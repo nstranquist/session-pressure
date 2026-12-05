@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Repair a hand-changed file in the active release.** A binary copied over
+  an installed CLI changes the active release, and promotion then stops with
+  `release digest mismatch`. That error now names
+  `session-pressure-release repair`. `repair --check` lists each active
+  release file that differs from `release.json`. `repair` clones the recorded
+  revision, runs that revision's own release build, and restores a file only
+  when the rebuilt bytes have the recorded digest. It keeps each replaced
+  file under `repair-<time>/` in the release store, never rewrites
+  `release.json`, and refuses with `rebuild_mismatch` (changing nothing) when
+  a file does not rebuild to its digest, for example after a toolchain
+  update. `--bundle` restores from a rebuild made elsewhere under the same
+  rule. Each run records `session.pressure.release_repair`.
 - **Work runs restore the guard helper's modes.** A copy or restore that
   does not keep file modes could leave the installed helper writable, and
   then every `work run` was refused. Before it trusts the helper, `work run`
