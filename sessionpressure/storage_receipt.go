@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/filelock"
-	_ "modernc.org/sqlite"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 const StorageReceiptSchemaVersion = 1
@@ -103,7 +103,7 @@ func openStorageActionsSQLite(path string, readOnly bool) (*sql.DB, error) {
 		query.Add("_pragma", "journal_mode(WAL)")
 		query.Add("_pragma", "synchronous(FULL)")
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+	db, err := spdb.Open((&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, err
 	}

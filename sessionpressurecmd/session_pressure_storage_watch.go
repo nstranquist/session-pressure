@@ -3,7 +3,6 @@ package sessionpressurecmd
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,8 +15,8 @@ import (
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/notifyinbox"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"github.com/nstranquist/session-pressure/sessionpressure"
-	_ "modernc.org/sqlite"
 )
 
 // storage watch evaluates local disk capacity, Time Machine health, Time
@@ -316,7 +315,7 @@ func appendStorageWatchLog(path string, record any) error {
 		query.Add("_pragma", "busy_timeout(5000)")
 		query.Add("_pragma", "journal_mode(WAL)")
 		query.Add("_pragma", "synchronous(NORMAL)")
-		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+		db, err := spdb.Open((&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
 		if err != nil {
 			return err
 		}

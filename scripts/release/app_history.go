@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"golang.org/x/mod/semver"
-	_ "modernc.org/sqlite"
 )
 
 // App history is private, structured state. Original receipt bytes are preserved
@@ -68,7 +68,7 @@ func openAppHistoryAt(destination, dir string) (*appHistory, error) {
 	if err = os.Chmod(path, 0600); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := spdb.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +374,7 @@ func (h *appHistory) snapshot(root string) error {
 	if err = os.Chmod(name, 0600); err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", name)
+	db, err := spdb.Open(name)
 	if err != nil {
 		return err
 	}

@@ -17,8 +17,8 @@ import (
 
 	"github.com/nstranquist/session-pressure/internal/atomicfile"
 	"github.com/nstranquist/session-pressure/internal/filelock"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"github.com/nstranquist/session-pressure/sessionpressure"
-	_ "modernc.org/sqlite"
 )
 
 func PolicyPath(dir string) string  { return filepath.Join(dir, "cleanup-policy.json") }
@@ -321,7 +321,7 @@ func openActionsSQLite(path string, readOnly bool) (*sql.DB, error) {
 		query.Add("_pragma", "journal_mode(WAL)")
 		query.Add("_pragma", "synchronous(FULL)")
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+	db, err := spdb.Open((&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, err
 	}

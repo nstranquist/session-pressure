@@ -26,8 +26,8 @@ import (
 
 	"github.com/nstranquist/session-pressure/internal/filelock"
 	"github.com/nstranquist/session-pressure/internal/jsonl"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"golang.org/x/sys/unix"
-	_ "modernc.org/sqlite"
 )
 
 const CLIInvocationSourceID = "cli-invocations"
@@ -438,7 +438,7 @@ func openProductEventSpoolLocked(dbPath string) (*sql.DB, error) {
 	query.Add("_pragma", "journal_mode(WAL)")
 	query.Add("_pragma", "synchronous(NORMAL)")
 	dsn := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := spdb.Open(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +498,7 @@ func ReadProductEventsRaw(pathOrDir string) ([][]byte, error) {
 	query.Set("mode", "ro")
 	query.Add("_pragma", "busy_timeout(5000)")
 	dsn := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := spdb.Open(dsn)
 	if err != nil {
 		return nil, err
 	}

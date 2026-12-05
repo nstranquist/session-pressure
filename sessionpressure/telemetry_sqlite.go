@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 const telemetrySQLiteFile = "telemetry.sqlite"
@@ -38,7 +38,7 @@ func openTelemetrySQLite(path string, readOnly bool, durable bool) (*sql.DB, err
 			query.Add("_pragma", "synchronous(NORMAL)")
 		}
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+	db, err := spdb.Open((&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, err
 	}

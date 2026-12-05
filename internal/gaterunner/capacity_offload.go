@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 // History rule (telemetry-retention-v1, R2/R3): net_samples and
@@ -218,7 +220,7 @@ func verifyCapacityArchive(ctx context.Context, archive string, table offloadTab
 	q := url.Values{}
 	q.Add("mode", "ro")
 	q.Add("_pragma", "busy_timeout(2000)")
-	db, err := sql.Open("sqlite", "file:"+archive+"?"+q.Encode())
+	db, err := spdb.Open("file:" + archive + "?" + q.Encode())
 	if err != nil {
 		return err
 	}

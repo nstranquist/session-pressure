@@ -19,8 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"golang.org/x/sys/unix"
-	_ "modernc.org/sqlite"
 )
 
 // The cache index lives in SQLite. It replaced an append-only
@@ -142,7 +142,7 @@ func openIndexDB(path string, busy time.Duration, synchronous string) (*sql.DB, 
 	query := url.Values{}
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busy.Milliseconds()))
 	query.Add("_pragma", "synchronous("+synchronous+")")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+query.Encode())
+	db, err := spdb.Open("file:" + path + "?" + query.Encode())
 	if err != nil {
 		return nil, err
 	}

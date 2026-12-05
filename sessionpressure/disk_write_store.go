@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nstranquist/session-pressure/internal/jsonl"
-	_ "modernc.org/sqlite"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 const (
@@ -151,7 +151,7 @@ func openDiskWriteSQLite(path string, readOnly bool) (*sql.DB, error) {
 		query.Add("_pragma", "journal_mode(WAL)")
 		query.Add("_pragma", "synchronous(NORMAL)")
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+	db, err := spdb.Open((&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, err
 	}

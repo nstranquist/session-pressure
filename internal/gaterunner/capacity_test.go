@@ -2,7 +2,6 @@ package gaterunner
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"github.com/nstranquist/session-pressure/runnerfleet"
 )
 
@@ -235,7 +235,7 @@ func assertCapacityOffloaded(t *testing.T, s *capacityStore, archive string, wan
 	if rows != want || path != archive || check != "ok" {
 		t.Fatalf("receipt rows=%d archive=%s check=%s", rows, path, check)
 	}
-	db, err := sql.Open("sqlite", "file:"+archive+"?mode=ro")
+	db, err := spdb.Open("file:" + archive + "?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}

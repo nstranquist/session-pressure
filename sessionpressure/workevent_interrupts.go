@@ -3,7 +3,6 @@ package sessionpressure
 import (
 	"bufio"
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 // wrapperInterruptCounter counts wrapper-interrupted operations over the day
@@ -263,7 +264,7 @@ func (counter *wrapperInterruptCounter) consumeSQLite(maximumTimestamp time.Time
 	query := url.Values{}
 	query.Set("mode", "ro")
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", workEventIndexBusyTimeout.Milliseconds()))
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String())
+	db, err := spdb.Open((&url.URL{Scheme: "file", Path: dbPath, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return err
 	}

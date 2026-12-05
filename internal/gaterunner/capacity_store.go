@@ -10,9 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"github.com/nstranquist/session-pressure/runnerfleet"
-
-	_ "modernc.org/sqlite"
 )
 
 // capacityStoreName holds NIC counter samples per runner. Runners keep no
@@ -67,7 +66,7 @@ func openCapacityStore(dir string) (*capacityStore, error) {
 	q.Add("_pragma", "busy_timeout(2000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	db, err := spdb.Open("file:" + path + "?" + q.Encode())
 	if err != nil {
 		return nil, err
 	}

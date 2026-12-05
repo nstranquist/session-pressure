@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -10,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 func historyFixture(t *testing.T) (*appHistory, string, []string, string, []byte) {
@@ -112,7 +113,7 @@ func TestAppHistoryMigrationPreservesBytesAndOneLocalRollback(t *testing.T) {
 	if err = h.db.QueryRow(`SELECT count(*) FROM backups`).Scan(&n); err != nil || n != 3 {
 		t.Fatalf("backup index duplicated on retry: %d %v", n, err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(root, filepath.Base(h.dir), "history.sqlite"))
+	db, err := spdb.Open(filepath.Join(root, filepath.Base(h.dir), "history.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}

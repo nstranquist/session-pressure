@@ -1,10 +1,10 @@
 package gaterunner
 
 import (
-	"database/sql"
 	"testing"
 	"time"
 
+	"github.com/nstranquist/session-pressure/internal/spdb"
 	"github.com/nstranquist/session-pressure/runnerfleet"
 )
 
@@ -85,7 +85,7 @@ func TestProbeHistoryPrunedWithNetSamples(t *testing.T) {
 	if rows != 1 || check != "ok" {
 		t.Fatalf("probe receipt rows=%d check=%s", rows, check)
 	}
-	db, err := sql.Open("sqlite", "file:"+archive+"?mode=ro")
+	db, err := spdb.Open("file:" + archive + "?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}

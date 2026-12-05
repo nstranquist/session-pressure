@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/nstranquist/session-pressure/internal/spdb"
 )
 
 // Work-event read index.
@@ -106,7 +106,7 @@ func (store *WorkEventStore) workEventIndex() (*sql.DB, error) {
 	query.Add("_pragma", "journal_mode(WAL)")
 	query.Add("_pragma", "synchronous(NORMAL)")
 	query.Set("_txlock", "immediate")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+query.Encode())
+	db, err := spdb.Open("file:" + path + "?" + query.Encode())
 	if err != nil {
 		return nil, err
 	}
