@@ -33,7 +33,10 @@
   gate runner capacity store and its monthly archive, the storage-watch
   alert log, the Go build cache index, the CLI product event spool and the
   release install history. A writer refuses a database or side file that is
-  a symlink or not a regular file. The release history snapshot is written
+  a symlink or not a regular file. It never opens an existing store file to
+  do this, because closing that descriptor would release the SQLite locks of
+  a connection to the same store in the same process and let another process
+  write during a live read. The release history snapshot is written
   into an owner-only file, so the copy is never readable by others, even
   briefly.
 
