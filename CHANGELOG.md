@@ -25,11 +25,17 @@
   fault. A row whose timestamp or event column does not match its payload,
   or that its reader would reject, is a validation error.
 - **SQLite WAL files are private from the start.** SQLite gives a new
-  `-wal` or `-shm` file the mode of its database file. The session-pressure
-  stores set the database to 0600 only after they opened it, so under umask
-  022 the `-wal` and `-shm` files of a new store were readable by other
-  users. The stores now create the database file as 0600 before SQLite opens
-  it, and they tighten older `-wal` and `-shm` files.
+  `-wal`, `-shm` or journal file the mode of its database file. Most stores
+  set the database to 0600 only after they opened it, so under umask 022 the
+  side files of a new store were readable by other users. Every SQLite
+  writer now creates its database file as 0600 before SQLite opens it, and
+  tightens older `-wal` and `-shm` files: the resident and work stores, the
+  gate runner capacity store and its monthly archive, the storage-watch
+  alert log, the Go build cache index, the CLI product event spool and the
+  release install history. A writer refuses a database or side file that is
+  a symlink or not a regular file. The release history snapshot is written
+  into an owner-only file, so the copy is never readable by others, even
+  briefly.
 
 - **Repair a hand-changed file in the active release.** A binary copied over
   an installed CLI changes the active release, and promotion then stops with

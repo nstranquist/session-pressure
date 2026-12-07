@@ -47,3 +47,29 @@ func TestPrivateFilesKeepsWALAndSHMOwnerOnly(t *testing.T) {
 		t.Fatalf("wal after PrivateFiles = %v err=%v", info.Mode().Perm(), err)
 	}
 }
+
+func TestPrivateFilesRefusesLinksAndNonRegularSideFiles(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "elsewhere.sqlite")
+	if err := os.WriteFile(target, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "linked.sqlite")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrivateFiles(link); err == nil {
+		t.Fatal("PrivateFiles followed a symlinked database")
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("link target changed: mode=%v err=%v", info.Mode().Perm(), err)
+	}
+
+	path := filepath.Join(dir, "ledger.sqlite")
+	if err := os.Mkdir(path+"-wal", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrivateFiles(path); err == nil {
+		t.Fatal("PrivateFiles accepted a directory as the -wal file")
+	}
+}

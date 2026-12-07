@@ -62,6 +62,9 @@ func openCapacityStore(dir string) (*capacityStore, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, capacityStoreName)
+	if err := spdb.PrivateFiles(path); err != nil {
+		return nil, err
+	}
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(2000)")
 	q.Add("_pragma", "journal_mode(WAL)")
@@ -74,10 +77,6 @@ func openCapacityStore(dir string) (*capacityStore, error) {
 	if _, err := db.Exec(capacityStoreDDL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("capacity store schema: %w", err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-		db.Close()
-		return nil, err
 	}
 	return &capacityStore{db: db, archiveDir: defaultCapacityArchiveDir(dir)}, nil
 }

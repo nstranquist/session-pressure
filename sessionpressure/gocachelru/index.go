@@ -156,13 +156,9 @@ func openIndexDB(path string, busy time.Duration, synchronous string) (*sql.DB, 
 func (c *Cache) openIndexLocked() error {
 	if c.db == nil {
 		path := filepath.Join(c.dir, indexDBFile)
-		// Create the file owner-only; SQLite gives its -wal and -shm
-		// files the same mode.
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
+		if err := spdb.PrivateFiles(path); err != nil {
 			return err
 		}
-		f.Close()
 		db, err := openIndexDB(path, authorityLockTimeout, "NORMAL")
 		if err != nil {
 			return err

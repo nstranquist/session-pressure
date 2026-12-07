@@ -432,6 +432,11 @@ func openProductEventSpoolLocked(dbPath string) (*sql.DB, error) {
 		return productSpoolCached.db, nil
 	}
 	resetProductSpoolCacheLocked()
+	// The spool file is private by now; tighten -wal and -shm files that an
+	// older writer left wider.
+	if err := spdb.PrivateFiles(dbPath); err != nil {
+		return nil, err
+	}
 
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
@@ -452,7 +457,6 @@ func openProductEventSpoolLocked(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	_ = os.Chmod(dbPath, 0o600)
 	productSpoolCached.path = dbPath
 	productSpoolCached.dev = dev
 	productSpoolCached.ino = ino

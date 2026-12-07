@@ -130,7 +130,11 @@ func (s *capacityStore) offload(table offloadTable, now, cutoff time.Time) (capa
 	}
 	res.Rows = rows
 
-	// 2. Copy into the archive and commit it.
+	// 2. Copy into the archive and commit it. The archive is created
+	// owner-only first so its journal is private too.
+	if err := spdb.PrivateFiles(archive); err != nil {
+		return res, fmt.Errorf("capacity offload archive (nothing deleted): %w", err)
+	}
 	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS offload_archive`, archive); err != nil {
 		return res, fmt.Errorf("capacity offload attach: %w", err)
 	}
@@ -146,7 +150,6 @@ func (s *capacityStore) offload(table offloadTable, now, cutoff time.Time) (capa
 		return res, fmt.Errorf("capacity offload copy (nothing deleted): %w", err)
 	}
 	detach()
-	_ = os.Chmod(archive, 0o600)
 
 	// 3. Verify on a fresh handle: integrity_check and read-back.
 	if err := verifyCapacityArchive(ctx, archive, table, batch, rows); err != nil {

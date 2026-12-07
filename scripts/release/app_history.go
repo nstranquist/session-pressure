@@ -58,14 +58,7 @@ func openAppHistoryAt(destination, dir string) (*appHistory, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, "history.sqlite")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err = f.Close(); err != nil {
-		return nil, err
-	}
-	if err = os.Chmod(path, 0600); err != nil {
+	if err := spdb.PrivateFiles(path); err != nil {
 		return nil, err
 	}
 	db, err := spdb.Open(path)
@@ -365,13 +358,9 @@ func (h *appHistory) snapshot(root string) error {
 		return err
 	}
 	defer os.Remove(name)
-	if err = os.Remove(name); err != nil {
-		return err
-	}
+	// VACUUM INTO fills the empty 0600 temp file, so the copy is never
+	// readable by others, even for a moment.
 	if _, err = h.db.Exec(`VACUUM INTO ?`, name); err != nil {
-		return err
-	}
-	if err = os.Chmod(name, 0600); err != nil {
 		return err
 	}
 	db, err := spdb.Open(name)

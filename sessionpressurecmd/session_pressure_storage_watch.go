@@ -311,6 +311,9 @@ func appendStorageWatchLog(path string, record any) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
+		if err := spdb.PrivateFiles(path); err != nil {
+			return err
+		}
 		query := url.Values{}
 		query.Add("_pragma", "busy_timeout(5000)")
 		query.Add("_pragma", "journal_mode(WAL)")
@@ -327,7 +330,6 @@ func appendStorageWatchLog(path string, record any) error {
 		if _, err := db.Exec(`INSERT INTO storage_watch_alerts (raw_json) VALUES (?)`, string(body)); err != nil {
 			return err
 		}
-		_ = os.Chmod(path, 0o600)
 		return nil
 	}
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
