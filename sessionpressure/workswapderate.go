@@ -1,13 +1,8 @@
 package sessionpressure
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -172,75 +167,24 @@ type swapThrashHistoryEvent struct {
 	SwapThrash *SwapThrashTransition `json:"swap_thrash,omitempty"`
 }
 
-var swapThrashHistoryMarkers = [][]byte{
-	[]byte(`"event":"` + SwapThrashTransitionEvent + `"`),
-	[]byte(`"event":"resident_started"`),
-	[]byte(`"event":"resident_stopped"`),
-}
-
-// ReadSwapThrashEpisodes summarizes latch transitions since the cutoff. It
-// reads only day files that can hold rows in the window and decodes only
-// rows that carry a marker, so the cost stays small on a 14-day history.
+// ReadSwapThrashEpisodes summarizes latch transitions since the cutoff from
+// every history source, including archived day files when the window
+// reaches them. It reads only sources that can hold rows in the window and
+// decodes only latch and resident start/stop rows.
 func ReadSwapThrashEpisodes(dir string, since, now time.Time) (SwapThrashEpisodes, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, "snapshots-*.jsonl"))
+	history, err := ReadTelemetryHistory(dir, since, SwapThrashTransitionEvent, "resident_started", "resident_stopped")
 	if err != nil {
 		return SwapThrashEpisodes{}, err
 	}
-	sort.Strings(matches)
-	// Day files are named by local date; keep one day of slack for zones.
-	cutoff := ""
-	if !since.IsZero() {
-		cutoff = "snapshots-" + since.Local().Add(-24*time.Hour).Format("20060102") + ".jsonl"
-	}
-	rows := make([]swapThrashHistoryEvent, 0)
-	for _, path := range matches {
-		if cutoff != "" && filepath.Base(path) < cutoff {
+	rows := make([]swapThrashHistoryEvent, 0, len(history))
+	for _, entry := range history {
+		var row swapThrashHistoryEvent
+		if json.Unmarshal(entry.Payload, &row) != nil {
 			continue
 		}
-		file, err := os.Open(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return SwapThrashEpisodes{}, err
-		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 4096), 2<<20)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if !hasSwapThrashHistoryMarker(line) {
-				continue
-			}
-			var row swapThrashHistoryEvent
-			if json.Unmarshal(line, &row) != nil {
-				continue
-			}
-			if !since.IsZero() && row.Timestamp.Before(since) {
-				continue
-			}
-			rows = append(rows, row)
-		}
-		scanErr := scanner.Err()
-		_ = file.Close()
-		if scanErr != nil {
-			return SwapThrashEpisodes{}, scanErr
-		}
+		rows = append(rows, row)
 	}
-	sqliteRows, err := readSwapThrashEventsSQLite(dir, since)
-	if err != nil {
-		return SwapThrashEpisodes{}, err
-	}
-	rows = append(rows, sqliteRows...)
 	return summarizeSwapThrashEpisodes(rows, now), nil
-}
-
-func hasSwapThrashHistoryMarker(line []byte) bool {
-	for _, marker := range swapThrashHistoryMarkers {
-		if bytes.Contains(line, marker) {
-			return true
-		}
-	}
-	return false
 }
 
 func summarizeSwapThrashEpisodes(rows []swapThrashHistoryEvent, now time.Time) SwapThrashEpisodes {

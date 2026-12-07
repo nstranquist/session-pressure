@@ -755,6 +755,8 @@ func auditPressureTelemetry(runtime pressureRuntime, since, now time.Time, launc
 	var (
 		storeAudit                pressureAuditJSONL
 		pressureScanDuration      time.Duration
+		sqliteAudit               sessionpressure.SQLiteLedgerIntegrity
+		sqliteScanDuration        time.Duration
 		cliAudit                  pressureAuditJSONL
 		eventCounts               map[string]int
 		effective                 map[string]int
@@ -772,12 +774,18 @@ func auditPressureTelemetry(runtime pressureRuntime, since, now time.Time, launc
 		eventReadDuration         time.Duration
 	)
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		started := time.Now()
 		storeAudit = scanPressureJSONL(runtime.dir, since, now)
 		pressureScanDuration = time.Since(started)
+	}()
+	go func() {
+		defer wg.Done()
+		started := time.Now()
+		sqliteAudit = scanPressureSQLite(runtime.dir, since, now)
+		sqliteScanDuration = time.Since(started)
 	}()
 	go func() {
 		defer wg.Done()
@@ -823,10 +831,11 @@ func auditPressureTelemetry(runtime pressureRuntime, since, now time.Time, launc
 	currentResident := auditCurrentControllerResident(events, now, launchd)
 	pressureCommandCount := eventCounts["session.pressure.command"] + eventCounts["session_pressure.command"]
 	metrics := map[string]any{
-		"sessionpressure_jsonl": storeAudit, "cli_jsonl": cliAudit, "cli_writer": writer, "cli_writer_recent_2h": recentWriter, "product_writer": productWriter,
+		"sessionpressure_jsonl": storeAudit, "sessionpressure_sqlite": sqliteAudit, "cli_jsonl": cliAudit, "cli_writer": writer, "cli_writer_recent_2h": recentWriter, "product_writer": productWriter,
 		"cli_writer_current_controller": currentControllerWriter, "cli_writer_current_controller_since": currentControllerSince,
 		"cli_writer_current_controller_evidence": currentControllerEvidence,
 		"pressure_jsonl_scan_ms":                 float64(pressureScanDuration.Microseconds()) / 1000,
+		"pressure_sqlite_scan_ms":                float64(sqliteScanDuration.Microseconds()) / 1000,
 		"cli_jsonl_scan_ms":                      float64(cliScanDuration.Microseconds()) / 1000,
 		"cli_jsonl_cache":                        cliCache,
 		"writer_health_read_ms":                  float64(writerReadDuration.Microseconds()) / 1000,
@@ -839,6 +848,9 @@ func auditPressureTelemetry(runtime pressureRuntime, since, now time.Time, launc
 	findings := auditProductWriterIntegrity(productWriter)
 	if storeAudit.ParseErrors+storeAudit.ValidationErrors+storeAudit.InsecureFiles > 0 {
 		findings = append(findings, pressureFinding(pressureAuditFail, "pressure_telemetry_integrity", "SessionPressure JSONL has parse, validation, or file-permission failures"))
+	}
+	if sqliteAudit.ParseErrors+sqliteAudit.ValidationErrors+sqliteAudit.InsecureFiles > 0 {
+		findings = append(findings, pressureFinding(pressureAuditFail, "pressure_sqlite_integrity", fmt.Sprintf("SessionPressure SQLite ledgers have parse=%d validation=%d insecure_files=%d failures", sqliteAudit.ParseErrors, sqliteAudit.ValidationErrors, sqliteAudit.InsecureFiles)))
 	}
 	if cliAudit.ParseErrors+cliAudit.ValidationErrors+cliAudit.InsecureFiles > 0 {
 		findings = append(findings, pressureFinding(pressureAuditFail, "cli_telemetry_integrity", "CLI JSONL has parse, privacy, or file-permission failures"))
@@ -1215,6 +1227,17 @@ func scanPressureJSONL(dir string, since, now time.Time) pressureAuditJSONL {
 	for range targets {
 		mergePressureAuditJSONL(&result, <-results)
 	}
+	return result
+}
+
+// scanPressureSQLite checks the SQLite ledgers that replaced the JSONL
+// ledgers scanPressureJSONL reads: telemetry events and actions, work
+// events, and cleanup actions. Rows use the same window as the JSONL scan.
+func scanPressureSQLite(dir string, since, now time.Time) sessionpressure.SQLiteLedgerIntegrity {
+	until := now.Add(5 * time.Minute)
+	result := sessionpressure.AuditTelemetrySQLite(dir, since, until)
+	result.Add(sessionpressure.AuditWorkEventSQLite(dir, since, until))
+	result.Add(hostcleanup.AuditActionsSQLite(dir))
 	return result
 }
 

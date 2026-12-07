@@ -25,6 +25,9 @@ func openWorkControlEventsSQLite(path string, readOnly bool) (*sql.DB, error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, err
 		}
+		if err := spdb.PrivateFiles(path); err != nil {
+			return nil, err
+		}
 	}
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
@@ -53,7 +56,6 @@ func openWorkControlEventsSQLite(path string, readOnly bool) (*sql.DB, error) {
 			_ = db.Close()
 			return nil, err
 		}
-		_ = os.Chmod(path, 0o600)
 	}
 	return db, nil
 }

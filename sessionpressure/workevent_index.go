@@ -101,6 +101,9 @@ func (store *WorkEventStore) workEventIndex() (*sql.DB, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, workEventIndexName)
+	if err := spdb.PrivateFiles(path); err != nil {
+		return nil, err
+	}
 	query := url.Values{}
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", workEventIndexBusyTimeout.Milliseconds()))
 	query.Add("_pragma", "journal_mode(WAL)")
@@ -114,10 +117,6 @@ func (store *WorkEventStore) workEventIndex() (*sql.DB, error) {
 	if _, err := db.Exec(workEventIndexDDL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("work event index schema: %w", err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-		db.Close()
-		return nil, err
 	}
 	var version string
 	err = db.QueryRow(`SELECT value FROM work_event_index_meta WHERE key = 'schema'`).Scan(&version)

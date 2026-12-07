@@ -1,8 +1,12 @@
 // Command swap-lag-history replays resident telemetry to back the swap lag
 // release thresholds (Thresholds.SwapLagReleaseMinutes) with evidence.
 //
-// It reads snapshots-*.jsonl from the session-pressure data directory and
+// It reads every telemetry history source in the session-pressure data
+// directory (telemetry.sqlite, snapshots-*.jsonl day files and their
+// snapshots-*.jsonl*.gz archives, deduped on timestamp and event) and
 // reports:
+//   - the history span, the heartbeats that carried swap_lag_released, and
+//     the swap high-water mark over all history and over the last 7 days;
 //   - every red or critical record whose primary reason is the sticky swap
 //     rung, with the swap-thrash latch state at that moment;
 //   - the calm gaps between thrash episodes at swap >= the red line;
@@ -14,31 +18,33 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"time"
+
+	"github.com/nstranquist/session-pressure/sessionpressure"
 )
 
 type event struct {
-	Timestamp time.Time `json:"timestamp"`
-	Event     string    `json:"event"`
-	Snapshot  *struct {
+	Event    string `json:"event"`
+	Snapshot *struct {
 		Level       string   `json:"level"`
 		Reasons     []string `json:"reasons"`
 		FreePercent int      `json:"free_percent"`
 		SwapUsedMB  float64  `json:"swap_used_mb"`
 	} `json:"snapshot"`
 	Summary *struct {
-		Level         string  `json:"level"`
-		PrimaryReason string  `json:"primary_reason"`
-		FreePercent   int     `json:"free_percent"`
-		SwapUsedMB    float64 `json:"swap_used_mb"`
+		Level           string  `json:"level"`
+		PrimaryReason   string  `json:"primary_reason"`
+		FreePercent     int     `json:"free_percent"`
+		SwapUsedMB      float64 `json:"swap_used_mb"`
+		SwapLagReleased bool    `json:"swap_lag_released"`
 	} `json:"summary"`
 	SwapThrash *struct {
 		State      string  `json:"state"`
@@ -47,11 +53,12 @@ type event struct {
 }
 
 type levelRecord struct {
-	at     time.Time
-	level  string
-	reason string
-	free   int
-	swapMB float64
+	at       time.Time
+	level    string
+	reason   string
+	free     int
+	swapMB   float64
+	released bool
 }
 
 type thrashRecord struct {
@@ -72,48 +79,38 @@ func main() {
 		fmt.Fprintln(os.Stderr, "swap-lag-history:", err)
 		os.Exit(1)
 	}
-	report(os.Stdout, levels, thrash, *redMB)
+	report(os.Stdout, levels, thrash, *redMB, time.Now())
 }
 
 func load(dir string) ([]levelRecord, []thrashRecord, error) {
-	paths, err := filepath.Glob(filepath.Join(dir, "snapshots-*.jsonl"))
-	if err != nil || len(paths) == 0 {
-		return nil, nil, fmt.Errorf("no snapshots-*.jsonl in %s", dir)
+	history, err := sessionpressure.ReadTelemetryHistory(dir, time.Time{})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(history) == 0 {
+		return nil, nil, fmt.Errorf("no telemetry history in %s", dir)
 	}
 	var levels []levelRecord
 	var thrash []thrashRecord
-	for _, path := range paths {
-		file, err := os.Open(path)
-		if err != nil {
-			return nil, nil, err
+	for _, entry := range history {
+		var row event
+		if json.Unmarshal(entry.Payload, &row) != nil {
+			continue
 		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
-		for scanner.Scan() {
-			var row event
-			if json.Unmarshal(scanner.Bytes(), &row) != nil {
-				continue
+		switch {
+		case row.Event == sessionpressure.SwapThrashTransitionEvent && row.SwapThrash != nil:
+			thrash = append(thrash, thrashRecord{at: entry.Timestamp, state: row.SwapThrash.State, swapMB: row.SwapThrash.SwapUsedMB})
+		case row.Snapshot != nil:
+			reason := ""
+			if len(row.Snapshot.Reasons) > 0 {
+				reason = row.Snapshot.Reasons[0]
 			}
-			switch {
-			case row.Event == "swap_thrash_transition" && row.SwapThrash != nil:
-				thrash = append(thrash, thrashRecord{at: row.Timestamp, state: row.SwapThrash.State, swapMB: row.SwapThrash.SwapUsedMB})
-			case row.Snapshot != nil:
-				reason := ""
-				if len(row.Snapshot.Reasons) > 0 {
-					reason = row.Snapshot.Reasons[0]
-				}
-				levels = append(levels, levelRecord{row.Timestamp, row.Snapshot.Level, reason, row.Snapshot.FreePercent, row.Snapshot.SwapUsedMB})
-			case row.Summary != nil:
-				levels = append(levels, levelRecord{row.Timestamp, row.Summary.Level, row.Summary.PrimaryReason, row.Summary.FreePercent, row.Summary.SwapUsedMB})
-			}
-		}
-		file.Close()
-		if err := scanner.Err(); err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", path, err)
+			levels = append(levels, levelRecord{at: entry.Timestamp, level: row.Snapshot.Level, reason: reason, free: row.Snapshot.FreePercent, swapMB: row.Snapshot.SwapUsedMB})
+		case row.Summary != nil:
+			levels = append(levels, levelRecord{at: entry.Timestamp, level: row.Summary.Level, reason: row.Summary.PrimaryReason, free: row.Summary.FreePercent, swapMB: row.Summary.SwapUsedMB, released: row.Summary.SwapLagReleased})
 		}
 	}
-	sort.Slice(levels, func(i, j int) bool { return levels[i].at.Before(levels[j].at) })
-	sort.Slice(thrash, func(i, j int) bool { return thrash[i].at.Before(thrash[j].at) })
+	// History rows arrive in timestamp order, so both slices are sorted.
 	return levels, thrash, nil
 }
 
@@ -159,8 +156,36 @@ func calmGaps(thrash []thrashRecord) []gap {
 	return gaps
 }
 
-func report(out *os.File, levels []levelRecord, thrash []thrashRecord, redMB float64) {
-	fmt.Fprintf(out, "records: %d level, %d thrash transitions\n\n", len(levels), len(thrash))
+func report(out io.Writer, levels []levelRecord, thrash []thrashRecord, redMB float64, now time.Time) {
+	fmt.Fprintf(out, "records: %d level, %d thrash transitions\n", len(levels), len(thrash))
+	released, peak, weekPeak := 0, levelRecord{}, levelRecord{}
+	weekStart := now.Add(-7 * 24 * time.Hour)
+	for _, record := range levels {
+		if record.released {
+			released++
+		}
+		if record.swapMB > peak.swapMB {
+			peak = record
+		}
+		if !record.at.Before(weekStart) && record.swapMB > weekPeak.swapMB {
+			weekPeak = record
+		}
+	}
+	if len(levels) > 0 {
+		fmt.Fprintf(out, "level span: %s to %s\n", levels[0].at.UTC().Format(time.RFC3339), levels[len(levels)-1].at.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(out, "swap_lag_released heartbeats: %d\n", released)
+	for _, line := range []struct {
+		label  string
+		record levelRecord
+	}{{"swap high-water mark", peak}, {"swap max last 7 days", weekPeak}} {
+		if line.record.swapMB > 0 {
+			fmt.Fprintf(out, "%s: %.0f MB at %s\n", line.label, line.record.swapMB, line.record.at.UTC().Format(time.RFC3339))
+		} else {
+			fmt.Fprintf(out, "%s: 0 MB\n", line.label)
+		}
+	}
+	fmt.Fprintln(out)
 	fmt.Fprintln(out, "sticky swap rung red/critical records (primary reason):")
 	latched, calmMax := 0, time.Duration(0)
 	count := 0

@@ -312,6 +312,9 @@ func openActionsSQLite(path string, readOnly bool) (*sql.DB, error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, err
 		}
+		if err := spdb.PrivateFiles(path); err != nil {
+			return nil, err
+		}
 	}
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
@@ -336,7 +339,6 @@ func openActionsSQLite(path string, readOnly bool) (*sql.DB, error) {
 			_ = db.Close()
 			return nil, err
 		}
-		_ = os.Chmod(path, 0o600)
 	}
 	return db, nil
 }
@@ -366,7 +368,7 @@ func ReadActions(dir string, limit int) ([]Action, error) {
 				_ = file.Close()
 				return nil, fmt.Errorf("parse cleanup action ledger: %w", err)
 			}
-			if action.SchemaVersion != SchemaVersion || action.ID == "" || action.Timestamp.IsZero() {
+			if validateAction(action) != nil {
 				_ = file.Close()
 				return nil, fmt.Errorf("cleanup action ledger contains an invalid row")
 			}
@@ -400,7 +402,7 @@ func ReadActions(dir string, limit int) ([]Action, error) {
 			if err := json.Unmarshal([]byte(raw), &action); err != nil {
 				return nil, fmt.Errorf("parse cleanup action sqlite ledger: %w", err)
 			}
-			if action.SchemaVersion != SchemaVersion || action.ID == "" || action.Timestamp.IsZero() {
+			if validateAction(action) != nil {
 				return nil, fmt.Errorf("cleanup action sqlite ledger contains an invalid row")
 			}
 			rows = append(rows, action)
@@ -413,6 +415,30 @@ func ReadActions(dir string, limit int) ([]Action, error) {
 		rows = rows[len(rows)-limit:]
 	}
 	return rows, nil
+}
+
+// validateAction is the row rule ReadActions enforces.
+func validateAction(action Action) error {
+	if action.SchemaVersion != SchemaVersion || action.ID == "" || action.Timestamp.IsZero() {
+		return errors.New("cleanup action lacks schema version, id or timestamp")
+	}
+	return nil
+}
+
+// AuditActionsSQLite checks every row of the SQLite cleanup action ledger.
+// The ledger has no timestamp column, so the whole ledger is in scope, as
+// the whole legacy JSONL file was.
+func AuditActionsSQLite(dir string) sessionpressure.SQLiteLedgerIntegrity {
+	return sessionpressure.AuditSQLiteLedger(ActionsSQLitePath(dir), sessionpressure.SQLiteLedgerQuery{
+		Query: `SELECT 0, '', raw_json FROM cleanup_actions`,
+		Validate: func(_ int64, _ string, payload []byte) error {
+			var action Action
+			if err := json.Unmarshal(payload, &action); err != nil {
+				return err
+			}
+			return validateAction(action)
+		},
+	})
 }
 
 func randomID(prefix string) (string, error) {

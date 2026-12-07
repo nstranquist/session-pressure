@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Telemetry history readers see archived days and the SQLite store.**
+  Telemetry events live in three places: `telemetry.sqlite`, the older
+  `snapshots-YYYYMMDD.jsonl` day files, and the gzip archives that retention
+  moves aged day files into. One reader now covers all three. It returns a
+  row found in more than one place once, keyed by timestamp and event, and
+  it opens only the day files that can hold rows in the window.
+  `telemetry --since`, `work evaluate --since` and the `work stats`
+  swap-thrash episodes use it, so a window longer than the retention period
+  no longer drops the archived days. `scripts/swap-lag-history` used to read
+  only the uncompressed day files, so it missed the archived days and every
+  row written after the SQLite cutover. It now uses the same reader and also
+  prints the history span, the count of heartbeats with `swap_lag_released`,
+  and the swap high-water mark.
+- **The audit checks the SQLite ledgers.** Snapshots, actions, work events
+  and cleanup actions moved from JSONL files to SQLite, so the audit's
+  integrity scan had no new rows to check. It now also reads
+  `telemetry.sqlite`, `work-events.sqlite` and
+  `resource-cleanup-actions.sqlite` read-only. It reports
+  `sessionpressure_sqlite` (files, rows, parse errors, validation errors,
+  files other users can read) and fails `pressure_sqlite_integrity` on any
+  fault. A row whose timestamp or event column does not match its payload,
+  or that its reader would reject, is a validation error.
+- **SQLite WAL files are private from the start.** SQLite gives a new
+  `-wal` or `-shm` file the mode of its database file. The session-pressure
+  stores set the database to 0600 only after they opened it, so under umask
+  022 the `-wal` and `-shm` files of a new store were readable by other
+  users. The stores now create the database file as 0600 before SQLite opens
+  it, and they tighten older `-wal` and `-shm` files.
+
 - **Repair a hand-changed file in the active release.** A binary copied over
   an installed CLI changes the active release, and promotion then stops with
   `release digest mismatch`. That error now names

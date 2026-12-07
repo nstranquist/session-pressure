@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -472,48 +473,23 @@ func readActionRows(path string, since time.Time) (rows []Action, resultErr erro
 	return rows, nil
 }
 
+// ReadEvents returns the newest limit events at or after since (all when
+// limit < 1) from every history source (see ReadTelemetryHistory), oldest
+// first. Only the returned rows are decoded.
 func (store *TelemetryStore) ReadEvents(limit int, since time.Time) ([]TelemetryEvent, error) {
-	matches, err := filepath.Glob(filepath.Join(store.Dir, "snapshots-*.jsonl"))
+	history, err := ReadTelemetryHistory(store.Dir, since)
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(matches)
-	rows := make([]TelemetryEvent, 0)
-	for _, path := range matches {
-		file, err := os.Open(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, err
+	rows := make([]TelemetryEvent, 0, min(len(history), max(limit, 0)))
+	for index := len(history) - 1; index >= 0 && (limit < 1 || len(rows) < limit); index-- {
+		var event TelemetryEvent
+		if json.Unmarshal(history[index].Payload, &event) != nil {
+			continue
 		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 4096), 2<<20)
-		for scanner.Scan() {
-			var event TelemetryEvent
-			if json.Unmarshal(scanner.Bytes(), &event) != nil {
-				continue
-			}
-			if !since.IsZero() && event.Timestamp.Before(since) {
-				continue
-			}
-			rows = append(rows, event)
-		}
-		scanErr := scanner.Err()
-		_ = file.Close()
-		if scanErr != nil {
-			return nil, scanErr
-		}
+		rows = append(rows, event)
 	}
-	sqliteRows, sqliteErr := store.readEventsSQLite(since)
-	if sqliteErr != nil {
-		return nil, sqliteErr
-	}
-	rows = append(rows, sqliteRows...)
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Timestamp.Before(rows[j].Timestamp) })
-	if limit > 0 && len(rows) > limit {
-		rows = rows[len(rows)-limit:]
-	}
+	slices.Reverse(rows)
 	return rows, nil
 }
 

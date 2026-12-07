@@ -25,6 +25,9 @@ func openTelemetrySQLite(path string, readOnly bool, durable bool) (*sql.DB, err
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, err
 		}
+		if err := spdb.PrivateFiles(path); err != nil {
+			return nil, err
+		}
 	}
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
@@ -69,7 +72,6 @@ func openTelemetrySQLite(path string, readOnly bool, durable bool) (*sql.DB, err
 			_ = db.Close()
 			return nil, err
 		}
-		_ = os.Chmod(path, 0o600)
 	}
 	return db, nil
 }
@@ -122,49 +124,6 @@ func (store *TelemetryStore) sqliteBytesForDay(dayKey string) int64 {
 		total += part
 	}
 	return total
-}
-
-func (store *TelemetryStore) readEventsSQLite(since time.Time) ([]TelemetryEvent, error) {
-	path := store.sqlitePath()
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-	db, err := openTelemetrySQLite(path, true, false)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	var sqlRows *sql.Rows
-	if since.IsZero() {
-		sqlRows, err = db.Query(`SELECT payload FROM telemetry_events ORDER BY ts_ns ASC, id ASC`)
-	} else {
-		sqlRows, err = db.Query(`SELECT payload FROM telemetry_events WHERE ts_ns >= ? ORDER BY ts_ns ASC, id ASC`, since.UTC().UnixNano())
-	}
-	if err != nil {
-		if strings.Contains(err.Error(), "no such table") {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer sqlRows.Close()
-	var events []TelemetryEvent
-	for sqlRows.Next() {
-		var raw string
-		if scanErr := sqlRows.Scan(&raw); scanErr != nil {
-			return nil, scanErr
-		}
-		var event TelemetryEvent
-		if json.Unmarshal([]byte(raw), &event) != nil {
-			continue
-		}
-		if !since.IsZero() && event.Timestamp.Before(since) {
-			continue
-		}
-		events = append(events, event)
-	}
-	return events, sqlRows.Err()
 }
 
 func (store *TelemetryStore) readEventPayloadsSQLite(dayKey string) ([][]byte, error) {
@@ -231,7 +190,7 @@ func (store *TelemetryStore) readActionsSQLite(since time.Time) ([]Action, error
 		if decodeErr := json.Unmarshal([]byte(raw), &action); decodeErr != nil {
 			return nil, fmt.Errorf("decode action ledger %s row %d: %w", telemetrySQLiteFile, id, decodeErr)
 		}
-		if action.SchemaVersion != SchemaVersion || action.Timestamp.IsZero() || strings.TrimSpace(action.Kind) == "" || strings.TrimSpace(action.Result) == "" {
+		if validateTelemetryAction(action) != nil {
 			return nil, fmt.Errorf("invalid action ledger %s row %d", telemetrySQLiteFile, id)
 		}
 		if since.IsZero() || !action.Timestamp.Before(since) {
@@ -244,51 +203,10 @@ func (store *TelemetryStore) readActionsSQLite(since time.Time) ([]Action, error
 	return actions, nil
 }
 
-func readSwapThrashEventsSQLite(dir string, since time.Time) ([]swapThrashHistoryEvent, error) {
-	path := filepath.Join(dir, telemetrySQLiteFile)
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
+// validateTelemetryAction is the row rule the action ledger reader enforces.
+func validateTelemetryAction(action Action) error {
+	if action.SchemaVersion != SchemaVersion || action.Timestamp.IsZero() || strings.TrimSpace(action.Kind) == "" || strings.TrimSpace(action.Result) == "" {
+		return errors.New("action row lacks schema version, timestamp, kind or result")
 	}
-	db, err := openTelemetrySQLite(path, true, false)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	var sqlRows *sql.Rows
-	if since.IsZero() {
-		sqlRows, err = db.Query(
-			`SELECT payload FROM telemetry_events WHERE event IN (?, ?, ?) ORDER BY ts_ns ASC, id ASC`,
-			SwapThrashTransitionEvent, "resident_started", "resident_stopped",
-		)
-	} else {
-		sqlRows, err = db.Query(
-			`SELECT payload FROM telemetry_events WHERE event IN (?, ?, ?) AND ts_ns >= ? ORDER BY ts_ns ASC, id ASC`,
-			SwapThrashTransitionEvent, "resident_started", "resident_stopped", since.UTC().UnixNano(),
-		)
-	}
-	if err != nil {
-		if strings.Contains(err.Error(), "no such table") {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer sqlRows.Close()
-	var out []swapThrashHistoryEvent
-	for sqlRows.Next() {
-		var raw string
-		if scanErr := sqlRows.Scan(&raw); scanErr != nil {
-			return nil, scanErr
-		}
-		var row swapThrashHistoryEvent
-		if json.Unmarshal([]byte(raw), &row) != nil {
-			continue
-		}
-		if !since.IsZero() && row.Timestamp.Before(since) {
-			continue
-		}
-		out = append(out, row)
-	}
-	return out, sqlRows.Err()
+	return nil
 }
