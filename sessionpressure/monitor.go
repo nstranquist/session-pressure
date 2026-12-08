@@ -594,9 +594,6 @@ func (monitor *Monitor) Run(ctx context.Context) error {
 			lastStorageLevel = snapshot.Storage.Level
 			monitor.attachDiskWrite(&snapshot)
 			monitor.observeProcessIncidents(ctx, snapshot)
-			if monitor.EnforceBrowsers {
-				_ = enforceBrowserControl(ctx, monitor.Store.Dir, &browserControlEvidence{snapshot: snapshot, policy: monitor.Policy})
-			}
 			recovered := lastSampleError != ""
 			lastSampleError = ""
 			annotateQuiescence(snapshot.TopAgentTrees, monitor.Policy, quiescentStreak)
@@ -644,6 +641,9 @@ func (monitor *Monitor) Run(ctx context.Context) error {
 			snapshot.TelemetryBytesToday = monitor.Store.BytesForDay(snapshot.Timestamp)
 			stats.apply(&snapshot, monitor.Policy)
 			snapshot = Evaluate(snapshot, monitor.Policy)
+			if monitor.EnforceBrowsers {
+				_ = enforceBrowserControl(ctx, monitor.Store.Dir, &browserControlEvidence{snapshot: snapshot, policy: monitor.Policy})
+			}
 			now := monitor.Now()
 			event, persist := selectResidentTelemetryEvent(now, lastPersist, lastTransitionPersist, recovered, consecutive, monitor.Policy)
 			if persist {

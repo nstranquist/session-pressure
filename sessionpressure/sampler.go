@@ -86,6 +86,7 @@ type Sampler struct {
 	hostCPULast              hostCPUTicks
 	hostCPULastAt            time.Time
 	hostCPULastWallAt        time.Time
+	hostCPUHistory           []hostCPUSamplePoint
 	swapIOMu                 sync.Mutex
 	swapIOLast               swapIOCounter
 	swapIOLastAt             time.Time
@@ -139,10 +140,25 @@ type hostCPUTicks struct {
 	Total uint64
 }
 
+type hostCPUSamplePoint struct {
+	ticks  hostCPUTicks
+	at     time.Time
+	wallAt time.Time
+}
+
+type hostCPUReading struct {
+	livePercent    float64
+	liveWindow     time.Duration
+	rollingPercent float64
+	rollingWindow  time.Duration
+}
+
 const (
 	hostCPUInitialPollInterval         = 50 * time.Millisecond
 	hostCPUInitialMaxWait              = 1250 * time.Millisecond
 	hostCPUMinimumLiveWindow           = 250 * time.Millisecond
+	hostCPURollingWindow               = 30 * time.Second
+	hostCPUHistoryLimit                = 128
 	processCPUWarmupInterval           = 100 * time.Millisecond
 	residentInventoryRefreshDelay      = 10 * time.Millisecond
 	residentInventoryRefreshTimeout    = 10 * time.Second
@@ -371,7 +387,9 @@ func (sampler *Sampler) Sample(ctx context.Context, policy Policy) (Snapshot, er
 	// on its first sample; later calls already carry a baseline and return
 	// immediately. This prevents a saturated host from looking normal during a
 	// new resident's readiness warm-up while preserving the cheap steady path.
-	hostCPUPercent, hostCPUWindow, hostCPUErr := sampler.sampleHostCPU(ctx, true)
+	hostCPU, hostCPUErr := sampler.sampleHostCPUReading(ctx, true)
+	hostCPUPercent := hostCPU.livePercent
+	hostCPUWindow := hostCPU.liveWindow
 	phases["host_cpu"] = phase(&mark)
 	forceInventory := sampler.role != "resident" ||
 		float64(freePercent) <= policy.Thresholds.FreeWarningPercent ||
@@ -402,8 +420,8 @@ func (sampler *Sampler) Sample(ctx context.Context, policy Policy) (Snapshot, er
 		HostCPUSampleWindowMS:      float64(hostCPUWindow.Microseconds()) / 1000,
 		HostCPULivePercent:         hostCPUPercent,
 		HostCPULiveWindowMS:        float64(hostCPUWindow.Microseconds()) / 1000,
-		HostCPURollingPercent:      hostCPUPercent,
-		HostCPURollingWindowMS:     float64(hostCPUWindow.Microseconds()) / 1000,
+		HostCPURollingPercent:      hostCPU.rollingPercent,
+		HostCPURollingWindowMS:     float64(hostCPU.rollingWindow.Microseconds()) / 1000,
 		HostCPURollingAvailable:    hostCPUErr == nil,
 		AgentCPUAvailable:          len(processes) > 0,
 		ProcessCount:               len(processes),
@@ -549,8 +567,16 @@ func applySwapIORate(snapshot *Snapshot, rate swapIORate, ok bool) {
 }
 
 func (sampler *Sampler) sampleHostCPU(ctx context.Context, waitForInitialWindow bool) (float64, time.Duration, error) {
+	reading, err := sampler.sampleHostCPUReading(ctx, waitForInitialWindow)
+	if err != nil {
+		return 0, 0, err
+	}
+	return reading.livePercent, reading.liveWindow, nil
+}
+
+func (sampler *Sampler) sampleHostCPUReading(ctx context.Context, waitForInitialWindow bool) (hostCPUReading, error) {
 	if sampler.hostCPUSource == nil {
-		return 0, 0, fmt.Errorf("native host CPU sampler unavailable")
+		return hostCPUReading{}, fmt.Errorf("native host CPU sampler unavailable")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -563,7 +589,7 @@ func (sampler *Sampler) sampleHostCPU(ctx context.Context, waitForInitialWindow 
 	}
 	current, err := sampler.hostCPUSource()
 	if err != nil {
-		return 0, 0, err
+		return hostCPUReading{}, err
 	}
 	currentAt := now()
 	currentWallAt := time.Now()
@@ -581,13 +607,25 @@ func (sampler *Sampler) sampleHostCPU(ctx context.Context, waitForInitialWindow 
 		sampler.hostCPULast = current
 		sampler.hostCPULastAt = currentAt
 		sampler.hostCPULastWallAt = currentWallAt
-		return percent, window, nil
+		rollingPercent, rollingWindow := sampler.recordHostCPURollingLocked(
+			hostCPUSamplePoint{ticks: baseline, at: baselineAt, wallAt: baselineWallAt},
+			hostCPUSamplePoint{ticks: current, at: currentAt, wallAt: currentWallAt},
+			percent,
+			window,
+		)
+		return hostCPUReading{
+			livePercent:    percent,
+			liveWindow:     window,
+			rollingPercent: rollingPercent,
+			rollingWindow:  rollingWindow,
+		}, nil
 	}
 	if !waitForInitialWindow {
 		sampler.hostCPULast = current
 		sampler.hostCPULastAt = currentAt
 		sampler.hostCPULastWallAt = currentWallAt
-		return 0, 0, fmt.Errorf("native host CPU baseline initialized")
+		sampler.hostCPUHistory = []hostCPUSamplePoint{{ticks: current, at: currentAt, wallAt: currentWallAt}}
+		return hostCPUReading{}, fmt.Errorf("native host CPU baseline initialized")
 	}
 	if baseline.Total == 0 || baselineAt.IsZero() {
 		baseline = current
@@ -605,13 +643,13 @@ func (sampler *Sampler) sampleHostCPU(ctx context.Context, waitForInitialWindow 
 	for {
 		select {
 		case <-ctx.Done():
-			return 0, 0, ctx.Err()
+			return hostCPUReading{}, ctx.Err()
 		case <-deadline.C:
-			return 0, 0, fmt.Errorf("native host CPU counters did not advance within %s", hostCPUInitialMaxWait)
+			return hostCPUReading{}, fmt.Errorf("native host CPU counters did not advance within %s", hostCPUInitialMaxWait)
 		case <-ticker.C:
 			second, sampleErr := sampler.hostCPUSource()
 			if sampleErr != nil {
-				return 0, 0, sampleErr
+				return hostCPUReading{}, sampleErr
 			}
 			secondAt := now()
 			secondWallAt := time.Now()
@@ -623,9 +661,58 @@ func (sampler *Sampler) sampleHostCPU(ctx context.Context, waitForInitialWindow 
 			sampler.hostCPULast = second
 			sampler.hostCPULastAt = secondAt
 			sampler.hostCPULastWallAt = secondWallAt
-			return percent, window, nil
+			rollingPercent, rollingWindow := sampler.recordHostCPURollingLocked(
+				hostCPUSamplePoint{ticks: baseline, at: baselineAt, wallAt: baselineWallAt},
+				hostCPUSamplePoint{ticks: second, at: secondAt, wallAt: secondWallAt},
+				percent,
+				window,
+			)
+			return hostCPUReading{
+				livePercent:    percent,
+				liveWindow:     window,
+				rollingPercent: rollingPercent,
+				rollingWindow:  rollingWindow,
+			}, nil
 		}
 	}
+}
+
+// recordHostCPURollingLocked maintains a bounded history of cumulative Mach CPU
+// counter points spanning hostCPURollingWindow so HostCPURollingPercent
+// reflects the true tick-weighted average over recent samples rather than
+// echoing the single live interval. Caller holds sampler.hostCPUMu.
+func (sampler *Sampler) recordHostCPURollingLocked(baseline, current hostCPUSamplePoint, livePercent float64, liveWindow time.Duration) (float64, time.Duration) {
+	if len(sampler.hostCPUHistory) == 0 {
+		if baseline.ticks.Total > 0 && !baseline.at.IsZero() {
+			sampler.hostCPUHistory = append(sampler.hostCPUHistory, baseline)
+		}
+	} else {
+		last := sampler.hostCPUHistory[len(sampler.hostCPUHistory)-1]
+		if current.ticks.Total < last.ticks.Total || current.ticks.Busy < last.ticks.Busy {
+			sampler.hostCPUHistory = sampler.hostCPUHistory[:0]
+			if baseline.ticks.Total > 0 && !baseline.at.IsZero() {
+				sampler.hostCPUHistory = append(sampler.hostCPUHistory, baseline)
+			}
+		}
+	}
+	sampler.hostCPUHistory = append(sampler.hostCPUHistory, current)
+	for len(sampler.hostCPUHistory) > 2 {
+		tooMany := len(sampler.hostCPUHistory) > hostCPUHistoryLimit
+		oldestWindow := cpuSampleWindow(sampler.hostCPUHistory[0].at, current.at, sampler.hostCPUHistory[0].wallAt, current.wallAt)
+		nextWindow := cpuSampleWindow(sampler.hostCPUHistory[1].at, current.at, sampler.hostCPUHistory[1].wallAt, current.wallAt)
+		if !tooMany && (oldestWindow <= hostCPURollingWindow || nextWindow < hostCPUMinimumLiveWindow) {
+			break
+		}
+		sampler.hostCPUHistory = sampler.hostCPUHistory[1:]
+	}
+	oldest := sampler.hostCPUHistory[0]
+	if rollingPercent, ok := hostCPUPercentBetween(oldest.ticks, current.ticks); ok {
+		rollingWindow := cpuSampleWindow(oldest.at, current.at, oldest.wallAt, current.wallAt)
+		if rollingWindow >= hostCPUMinimumLiveWindow {
+			return rollingPercent, rollingWindow
+		}
+	}
+	return livePercent, liveWindow
 }
 
 func cpuSampleWindow(previousAt, currentAt, previousWallAt, currentWallAt time.Time) time.Duration {

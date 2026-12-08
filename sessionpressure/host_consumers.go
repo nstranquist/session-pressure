@@ -66,6 +66,17 @@ func buildHostConsumersWithCatalog(processes []Process, trees []AgentTree, catal
 		return consumers[i].Executable < consumers[j].Executable
 	})
 	if len(consumers) > maxProjectedHostConsumers {
+		// Preserve the highest-CPU executable if it would be truncated by the
+		// RSS cap so low-RSS CPU runaways remain visible in attribution.
+		bestCPUIdx := 0
+		for i := 1; i < len(consumers); i++ {
+			if consumers[i].CPUPercentSum > consumers[bestCPUIdx].CPUPercentSum {
+				bestCPUIdx = i
+			}
+		}
+		if bestCPUIdx >= maxProjectedHostConsumers && consumers[bestCPUIdx].CPUPercentSum > 0 {
+			consumers[maxProjectedHostConsumers-1] = consumers[bestCPUIdx]
+		}
 		consumers = consumers[:maxProjectedHostConsumers]
 	}
 	return consumers

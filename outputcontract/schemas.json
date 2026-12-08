@@ -13468,6 +13468,13 @@
             }
           },
           {
+            "name": "cpu_block_samples",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
             "name": "last_sample",
             "required": true,
             "schema": {

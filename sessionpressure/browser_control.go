@@ -19,6 +19,7 @@ type BrowserControl struct {
 	Blocked           bool      `json:"blocked"`
 	Reason            string    `json:"reason"`
 	RecoverySamples   int       `json:"recovery_samples"`
+	CPUBlockSamples   int       `json:"cpu_block_samples,omitempty"`
 	LastSample        time.Time `json:"last_sample"`
 	UpdatedAt         time.Time `json:"updated_at"`
 	MaxRuntimeSeconds int       `json:"max_runtime_seconds"`
@@ -99,6 +100,7 @@ func evaluateBrowserControl(dir, path, mode string, evidence *browserControlEvid
 		state.Mode = mode
 		state.Blocked = true
 		state.RecoverySamples = 0
+		state.CPUBlockSamples = 0
 		state.LastSample = time.Time{}
 	}
 	state.MaxRuntimeSeconds = 120
@@ -115,10 +117,12 @@ func evaluateBrowserControl(dir, path, mode string, evidence *browserControlEvid
 	if state.Mode == "paused" {
 		state.Blocked = true
 		state.RecoverySamples = 0
+		state.CPUBlockSamples = 0
 		state.Reason = "Browser work is paused by the operator"
 	} else if !available || now.Sub(snapshot.Timestamp) > 30*time.Second || snapshot.Timestamp.After(now.Add(time.Second)) || !snapshot.HostCPUAvailable {
 		state.Blocked = true
 		state.RecoverySamples = 0
+		state.CPUBlockSamples = 0
 		state.Reason = "Waiting for fresh resident CPU evidence"
 	} else {
 		var policy Policy
@@ -128,27 +132,58 @@ func evaluateBrowserControl(dir, path, mode string, evidence *browserControlEvid
 			return BrowserControl{}, false, err
 		}
 		admission := AdmissionForWorkSnapshot(snapshot, policy, "resident")
-		if !admission.Allowed || snapshot.HostCPUPercent >= policy.Thresholds.HostCPURedPercent {
+		redCPU := policy.Thresholds.HostCPURedPercent
+		if redCPU <= 0 {
+			redCPU = 95
+		}
+		blockSamples := max(2, policy.WorkLimits.CPUBlockSamples)
+		cpuRed := snapshot.HostCPUPercent >= redCPU
+		cpuCorroborated := (snapshot.HostCPURollingAvailable && snapshot.HostCPURollingPercent >= redCPU) ||
+			snapshot.ConsecutiveSamples >= blockSamples
+		if !admission.Allowed || (cpuRed && (state.Blocked || cpuCorroborated)) {
 			state.Blocked = true
 			state.RecoverySamples = 0
+			state.CPUBlockSamples = 0
 			state.Reason = "Host pressure blocks browser work"
-		} else if state.Blocked && snapshot.Timestamp.After(state.LastSample.Add(5*time.Second)) {
-			if snapshot.HostCPUPercent <= policy.WorkLimits.CPUReleasePercent {
-				state.RecoverySamples++
-			} else {
+		} else if cpuRed {
+			// CPU-only red while currently unblocked requires CPUBlockSamples
+			// distinct samples before latching BROWSER_PAUSED, matching the
+			// work-admission hysteresis so a single transient burst does not
+			// trip a 10+ second recovery lock.
+			if state.LastSample.IsZero() || snapshot.Timestamp.After(state.LastSample) {
+				state.CPUBlockSamples++
+				state.LastSample = snapshot.Timestamp
+			}
+			if state.CPUBlockSamples >= blockSamples {
+				state.Blocked = true
 				state.RecoverySamples = 0
+				state.CPUBlockSamples = 0
+				state.Reason = "Host pressure blocks browser work"
 			}
-			if state.RecoverySamples >= 2 {
-				state.Blocked = false
-				state.Reason = "Host load recovered"
-			} else {
-				state.Reason = "Waiting for two fresh recovery samples"
+		} else if state.Blocked {
+			state.CPUBlockSamples = 0
+			if snapshot.Timestamp.After(state.LastSample.Add(5 * time.Second)) {
+				if snapshot.HostCPUPercent <= policy.WorkLimits.CPUReleasePercent {
+					state.RecoverySamples++
+				} else {
+					state.RecoverySamples = 0
+				}
+				if state.RecoverySamples >= 2 {
+					state.Blocked = false
+					state.Reason = "Host load recovered"
+				} else {
+					state.Reason = "Waiting for two fresh recovery samples"
+				}
 			}
+		} else {
+			state.CPUBlockSamples = 0
 		}
 		// LastSample only spaces recovery samples while blocked. Advancing it
 		// in steady unblocked state made every resident sample rewrite an
-		// otherwise identical record.
-		if state.Blocked && (state.LastSample.IsZero() || snapshot.Timestamp.After(state.LastSample.Add(5*time.Second))) {
+		// otherwise identical record. Record the blocking timestamp on any
+		// fresh transition into Blocked so the blocking sample itself cannot
+		// count as recovery.
+		if state.Blocked && (!previous.Blocked || state.LastSample.IsZero() || snapshot.Timestamp.After(state.LastSample.Add(5*time.Second))) {
 			state.LastSample = snapshot.Timestamp
 		}
 	}

@@ -957,6 +957,44 @@ func dominantSamplePhase(phases map[string]float64) (string, float64) {
 	return name, duration
 }
 
+func (snapshot Snapshot) topCPUConsumerSummary() string {
+	var bestHost HostConsumer
+	foundHost := false
+	for _, consumer := range snapshot.TopHostConsumers {
+		if consumer.CPUPercentSum < 1 || strings.TrimSpace(consumer.Executable) == "" {
+			continue
+		}
+		if !foundHost || consumer.CPUPercentSum > bestHost.CPUPercentSum ||
+			(consumer.CPUPercentSum == bestHost.CPUPercentSum && consumer.RSSSumMB > bestHost.RSSSumMB) ||
+			(consumer.CPUPercentSum == bestHost.CPUPercentSum && consumer.RSSSumMB == bestHost.RSSSumMB && consumer.Executable < bestHost.Executable) {
+			bestHost = consumer
+			foundHost = true
+		}
+	}
+	if foundHost {
+		if bestHost.ProcessCount > 1 {
+			return fmt.Sprintf("%s(%d) %.0f%%", bestHost.Executable, bestHost.ProcessCount, bestHost.CPUPercentSum)
+		}
+		return fmt.Sprintf("%s %.0f%%", bestHost.Executable, bestHost.CPUPercentSum)
+	}
+	var bestTree AgentTree
+	foundTree := false
+	for _, tree := range snapshot.TopAgentTrees {
+		if tree.CPUPercentSum < 1 || strings.TrimSpace(tree.Agent) == "" {
+			continue
+		}
+		if !foundTree || tree.CPUPercentSum > bestTree.CPUPercentSum ||
+			(tree.CPUPercentSum == bestTree.CPUPercentSum && tree.RSSSumMB > bestTree.RSSSumMB) {
+			bestTree = tree
+			foundTree = true
+		}
+	}
+	if foundTree {
+		return fmt.Sprintf("%s:%d %.0f%%", bestTree.Agent, bestTree.RootPID, bestTree.CPUPercentSum)
+	}
+	return ""
+}
+
 func (snapshot Snapshot) Summary() string {
 	top := "none"
 	if len(snapshot.TopAgentTrees) > 0 {
@@ -978,10 +1016,15 @@ func (snapshot Snapshot) Summary() string {
 		fmt.Sprintf("cpu=%.1f%%", snapshot.HostCPUPercent),
 		fmt.Sprintf("agents=%d/%.0fMB", snapshot.AgentTreeCount, snapshot.AgentRSSSumMB),
 		"top=" + top,
+	}
+	if topCPU := snapshot.topCPUConsumerSummary(); topCPU != "" {
+		parts = append(parts, "top_cpu="+topCPU)
+	}
+	parts = append(parts,
 		fmt.Sprintf("%s=%.1fMB/%.2f%%", selfLabel, snapshot.GuardRSSMB, snapshot.GuardCPUPercent),
 		fmt.Sprintf("sample=%.1fms", snapshot.SampleDurationMS),
 		fmt.Sprintf("storage=%s/%.1fGiB", snapshot.Storage.Level, float64(snapshot.Storage.AvailableBytes)/(1<<30)),
-	}
+	)
 	if snapshot.CoordinatedWork.Available {
 		parts = append(parts, fmt.Sprintf("work=%d/%d/%.1f%%", snapshot.CoordinatedWork.LeaseCount, snapshot.CoordinatedWork.ProcessCount, snapshot.CoordinatedWork.CPUPercent))
 	}
